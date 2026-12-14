@@ -4,14 +4,19 @@ import {PactMark} from '../components/AppShell';
 
 interface OnboardingPageProps {
   onEnterGuest: (loadDemo: boolean) => Promise<void>;
-  onCreateNamedWorkspace: (name: string) => Promise<void>;
+  onRegisterAccount: (payload: {
+    email: string;
+    password: string;
+    displayName: string;
+  }) => Promise<void>;
+  onLoginAccount: (payload: {email: string; password: string}) => Promise<void>;
 }
 
 const SLIDES = [
   {
     icon: <Camera className="w-6 h-6" />,
     title: 'Capture scattered promises in seconds',
-    body: 'Snap a receipt, record a voice note, upload a rental PDF, or paste a WhatsApp message. Gemini extracts the responsible party, amount, conditions, and deadline while preserving verbatim evidence.',
+    body: 'Snap a receipt, redact sensitive fields on-device, record a voice note, upload a rental PDF, or paste a WhatsApp message. Gemini extracts the responsible party, amount, conditions, and deadline while preserving verbatim evidence.',
   },
   {
     icon: <GitFork className="w-6 h-6" />,
@@ -27,29 +32,46 @@ const SLIDES = [
 
 export const OnboardingPage: React.FC<OnboardingPageProps> = ({
   onEnterGuest,
-  onCreateNamedWorkspace,
+  onRegisterAccount,
+  onLoginAccount,
 }) => {
   const [slideIdx, setSlideIdx] = useState(0);
   const [loadDemo, setLoadDemo] = useState(true);
-  const [workspaceName, setWorkspaceName] = useState('');
-  const [showNamedInput, setShowNamedInput] = useState(false);
+  const [authMode, setAuthMode] = useState<'guest' | 'login' | 'register'>('guest');
+  const [displayName, setDisplayName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const handleGuest = async () => {
     setBusy(true);
+    setErrorMsg(null);
     try {
       await onEnterGuest(loadDemo);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to start guest session.');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleNamed = async (e: React.FormEvent) => {
+  const handleAccountSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!workspaceName.trim()) return;
     setBusy(true);
+    setErrorMsg(null);
     try {
-      await onCreateNamedWorkspace(workspaceName.trim());
+      if (authMode === 'register') {
+        await onRegisterAccount({
+          email: email.trim(),
+          password,
+          displayName: displayName.trim() || email.split('@')[0],
+        });
+      } else {
+        await onLoginAccount({email: email.trim(), password});
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setBusy(false);
     }
@@ -109,82 +131,157 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
           </div>
         </div>
 
-        {/* Right Entry & Privacy Consent Panel */}
+        {/* Right Verified Session & Consent Panel */}
         <div className="lg:col-span-5 rounded-3xl bg-white dark:bg-[#13231E] border border-[#DCE4DF] dark:border-[#1F352E] p-7 sm:p-8 flex flex-col justify-between">
           <div>
-            <h2 className="font-display text-xl font-bold">Start tracking with consent</h2>
-            <p className="mt-2 text-sm text-[#64748B] dark:text-[#94ACA3]">
-              Try PACT immediately in an isolated guest workspace with real Gemini extraction, or create a personal local workspace.
+            <h2 className="font-display text-xl font-bold">Verified workspace access</h2>
+            <p className="mt-1.5 text-xs sm:text-sm text-[#64748B] dark:text-[#94ACA3]">
+              Try an isolated server-signed guest demo workspace, or sign in with a personal
+              password-protected account.
             </p>
 
-            <div className="mt-6 space-y-3 text-xs text-[#445B53] dark:text-[#A4B8B0]">
-              <div className="flex items-start gap-2.5">
-                <Lock className="w-4 h-4 text-[#123D32] dark:text-[#79D8AE] shrink-0 mt-0.5" />
-                <span>OTPs, passwords, and payment card numbers are redacted locally before AI processing.</span>
-              </div>
-              <div className="flex items-start gap-2.5">
-                <CheckCircle2 className="w-4 h-4 text-[#123D32] dark:text-[#79D8AE] shrink-0 mt-0.5" />
-                <span>No messages are ever sent automatically; every follow-up requires explicit approval.</span>
-              </div>
+            {/* Mode Switcher */}
+            <div className="mt-5 grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#F2F5F3] dark:bg-[#0F1C18] text-xs font-semibold">
+              {(
+                [
+                  {id: 'guest', label: 'Guest demo'},
+                  {id: 'login', label: 'Sign in'},
+                  {id: 'register', label: 'Create account'},
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setAuthMode(tab.id);
+                  }}
+                  className={`min-h-[38px] rounded-lg transition-colors ${
+                    authMode === tab.id
+                      ? 'bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714]'
+                      : 'text-[#445B53] dark:text-[#A4B8B0]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
 
-            <label className="mt-6 flex items-start gap-3 p-3.5 rounded-xl bg-[#F5F7F5] dark:bg-[#0F1D18] border border-[#E2EAE6] dark:border-[#1F352E] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={loadDemo}
-                onChange={(e) => setLoadDemo(e.target.checked)}
-                className="mt-0.5 w-4 h-4 accent-[#123D32]"
-              />
-              <span className="text-xs text-[#172B24] dark:text-[#ECF3F0]">
-                <strong>Pre-load 8 realistic demo commitments</strong>
-                <span className="block text-[#64748B] dark:text-[#94ACA3] mt-0.5">
-                  Includes laptop replacement dependency graph, overdue ₹2,499 refund, security deposit, and evidence vault.
-                </span>
-              </span>
-            </label>
-          </div>
+            {errorMsg && (
+              <div className="mt-4 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-3.5 py-2.5 text-xs text-[#DC2626] dark:text-red-300">
+                {errorMsg}
+              </div>
+            )}
 
-          <div className="mt-6 space-y-3">
-            <button
-              onClick={handleGuest}
-              disabled={busy}
-              className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#123D32] hover:bg-[#184E40] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-sm font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-            >
-              <span>{busy ? 'Preparing workspace...' : 'Continue as Guest'}</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
+            {authMode === 'guest' ? (
+              <div className="mt-5 space-y-4">
+                <div className="space-y-2.5 text-xs text-[#445B53] dark:text-[#A4B8B0]">
+                  <div className="flex items-start gap-2.5">
+                    <Lock className="w-4 h-4 text-[#123D32] dark:text-[#79D8AE] shrink-0 mt-0.5" />
+                    <span>
+                      Server-signed sessions, encrypted media storage, and pre-upload local
+                      redaction protect every captured item.
+                    </span>
+                  </div>
+                  <div className="flex items-start gap-2.5">
+                    <CheckCircle2 className="w-4 h-4 text-[#123D32] dark:text-[#79D8AE] shrink-0 mt-0.5" />
+                    <span>
+                      Guest workspaces are strictly isolated from personal accounts and expire
+                      automatically after 24 hours.
+                    </span>
+                  </div>
+                </div>
 
-            {!showNamedInput ? (
-              <button
-                onClick={() => setShowNamedInput(true)}
-                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-[#DCE4DF] dark:border-[#243E35] text-sm font-semibold text-[#172B24] dark:text-[#ECF3F0] hover:bg-[#F5F7F5] dark:hover:bg-[#1A2F28] transition-colors"
-              >
-                Personal Workspace Sign-In
-              </button>
+                <label className="flex items-start gap-3 p-3.5 rounded-xl bg-[#F5F7F5] dark:bg-[#0F1D18] border border-[#E2EAE6] dark:border-[#1F352E] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={loadDemo}
+                    onChange={(e) => setLoadDemo(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-[#123D32]"
+                  />
+                  <span className="text-xs text-[#172B24] dark:text-[#ECF3F0]">
+                    <strong>Pre-load 8 realistic demo commitments</strong>
+                    <span className="block text-[#64748B] dark:text-[#94ACA3] mt-0.5">
+                      Includes laptop replacement dependency graph, overdue ₹2,499 refund, security
+                      deposit, and evidence vault.
+                    </span>
+                  </span>
+                </label>
+
+                <button
+                  onClick={() => void handleGuest()}
+                  disabled={busy}
+                  className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#123D32] hover:bg-[#184E40] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-sm font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+                >
+                  <span>{busy ? 'Issuing signed session...' : 'Start Guest Demo Session'}</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
             ) : (
-              <form onSubmit={handleNamed} className="space-y-2.5 pt-2 border-t border-[#E5ECE8] dark:border-[#1E332C]">
-                <input
-                  type="text"
-                  value={workspaceName}
-                  onChange={(e) => setWorkspaceName(e.target.value)}
-                  placeholder="Your name (e.g., Aarav Sharma)"
-                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#CBD5D0] dark:border-[#2A463C] bg-white dark:bg-[#0F1D18] text-sm"
-                  required
-                />
+              <form onSubmit={(e) => void handleAccountSubmit(e)} className="mt-5 space-y-3">
+                {authMode === 'register' && (
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Full name</label>
+                    <input
+                      type="text"
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      placeholder="Aarav Sharma"
+                      required
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#CBD5D0] dark:border-[#2A463C] bg-white dark:bg-[#0F1D18] text-sm"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Email address</label>
+                  <input
+                    type="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    required
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#CBD5D0] dark:border-[#2A463C] bg-white dark:bg-[#0F1D18] text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">
+                    Password {authMode === 'register' && '(min 8 characters)'}
+                  </label>
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••"
+                    minLength={8}
+                    required
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#CBD5D0] dark:border-[#2A463C] bg-white dark:bg-[#0F1D18] text-sm"
+                  />
+                </div>
+
                 <button
                   type="submit"
                   disabled={busy}
-                  className="w-full min-h-[44px] rounded-xl bg-[#184E40] text-white text-sm font-semibold"
+                  className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#123D32] hover:bg-[#184E40] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-sm font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
                 >
-                  Open Personal Workspace
+                  <span>
+                    {busy
+                      ? 'Authenticating...'
+                      : authMode === 'register'
+                        ? 'Create Protected Account'
+                        : 'Sign In to Workspace'}
+                  </span>
+                  <ArrowRight className="w-4 h-4" />
                 </button>
               </form>
             )}
-
-            <p className="text-[11px] text-[#64748B] dark:text-[#869E95] text-center">
-              Google Sign-In via Firebase Auth is optional and not configured in this local build. All local records persist across page reloads.
-            </p>
           </div>
+
+          <p className="mt-6 text-[11px] text-[#64748B] dark:text-[#869E95] text-center">
+            Passwords are salted &amp; hashed server-side with scrypt. Session tokens are signed by
+            the server and never saved in browser localStorage.
+          </p>
         </div>
       </div>
     </div>

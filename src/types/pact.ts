@@ -114,6 +114,9 @@ export interface EvidenceItem {
   fileName?: string | null;
   mimeType?: string | null;
   dataUrl?: string | null;
+  blobId?: string | null;
+  hasMedia?: boolean;
+  byteLength?: number | null;
   extractedText: string;
   evidenceExcerpt: string;
   capturedAt: string;

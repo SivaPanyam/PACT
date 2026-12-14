@@ -23,6 +23,7 @@ import {
   transcribeAudioWithGemini,
 } from './server/ai/geminiClient.ts';
 import {store} from './server/database/store.ts';
+import {readEncryptedEvidenceBlob} from './server/database/blobStorage.ts';
 import {
   buildPersonalCommitmentGraph,
   getDownstreamActivityLabelsForCommitment,
@@ -36,7 +37,20 @@ import {
   findPotentialDuplicateCommitments,
   matchPaymentEvidence,
 } from './server/engines/verification.ts';
-import {rateLimit, requireWorkspaceAuth, type PactRequest} from './server/middleware/authAndSecurity.ts';
+import {
+  clearSessionCookie,
+  hashPassword,
+  issueSessionToken,
+  parseCookies,
+  rateLimit,
+  requireWorkspaceAuth,
+  revokeSession,
+  SESSION_COOKIE_NAME,
+  setSessionCookie,
+  verifyPassword,
+  verifySessionToken,
+  type PactRequest,
+} from './server/middleware/authAndSecurity.ts';
 import {
   ALLOWED_AUDIO_MIMES,
   ALLOWED_DOCUMENT_MIMES,
@@ -69,13 +83,107 @@ export function createApp() {
       capabilities: {
         geminiApiConfigured: geminiConfigured,
         localPersistence: true,
-        gmailOAuthConfigured: Boolean(process.env.GOOGLE_OAUTH_CLIENT_ID),
-        calendarOAuthConfigured: Boolean(process.env.GOOGLE_OAUTH_CLIENT_ID),
+        encryptedBlobStorage: true,
+        signedSessions: true,
+        gmailOAuthConfigured: false,
+        calendarOAuthConfigured: false,
       },
     });
   });
 
-  // Protect all other /api/* routes with workspace auth & isolation
+  // --- AUTHENTICATION & SIGNED SESSION ENDPOINTS (Public) ---
+  app.post('/api/auth/guest', rateLimit(20, 60_000), (req, res) => {
+    const loadDemo = Boolean(req.body?.loadDemo);
+    const guestUserId = `guest_${crypto.randomBytes(10).toString('hex')}`;
+    const user = store.ensureUser(guestUserId, true, 'Guest Demo Workspace');
+    if (loadDemo) {
+      store.loadDemoDataForUser(guestUserId, false);
+    }
+    const {token, expiresAt} = issueSessionToken(guestUserId, true);
+    setSessionCookie(res, token, true);
+    res.status(201).json({token, expiresAt, user, isGuest: true});
+  });
+
+  app.post('/api/auth/register', rateLimit(15, 60_000), (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({error: 'Please enter a valid email address.'});
+      return;
+    }
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({error: 'Password must be at least 8 characters long.'});
+      return;
+    }
+    if (store.findAccountByEmail(email)) {
+      res.status(409).json({error: 'An account with this email already exists. Please sign in instead.'});
+      return;
+    }
+
+    const passwordHash = hashPassword(password);
+    const account = store.createAccount({
+      email,
+      displayName: displayName || email.split('@')[0],
+      passwordHash,
+    });
+    const user = store.getUser(account.userId)!;
+    const {token, expiresAt} = issueSessionToken(account.userId, false);
+    setSessionCookie(res, token, false);
+    res.status(201).json({token, expiresAt, user, isGuest: false});
+  });
+
+  app.post('/api/auth/login', rateLimit(20, 60_000), (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    const account = store.findAccountByEmail(email);
+    if (!account || !verifyPassword(password, account.passwordHash)) {
+      res.status(401).json({error: 'Invalid email or password.'});
+      return;
+    }
+
+    const user = store.ensureUser(account.userId, false, account.displayName);
+    const {token, expiresAt} = issueSessionToken(account.userId, false);
+    setSessionCookie(res, token, false);
+    res.json({token, expiresAt, user, isGuest: false});
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const authHeader = req.headers.authorization;
+    let token = '';
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      token = authHeader.slice(7).trim();
+    } else {
+      token = parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME] || '';
+    }
+    const session = verifySessionToken(token);
+    if (!session) {
+      res.status(401).json({authenticated: false});
+      return;
+    }
+    const user = store.ensureUser(session.userId, session.isGuest);
+    res.json({authenticated: true, token, user, isGuest: session.isGuest});
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const authHeader = req.headers.authorization;
+    let token = '';
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      token = authHeader.slice(7).trim();
+    } else {
+      token = parseCookies(req.headers.cookie)[SESSION_COOKIE_NAME] || '';
+    }
+    const session = verifySessionToken(token);
+    if (session) {
+      revokeSession(session.sessionId);
+    }
+    clearSessionCookie(res);
+    res.json({loggedOut: true});
+  });
+
+  // Protect all other /api/* routes with verified server-signed session auth
   const api = express.Router();
   api.use(requireWorkspaceAuth);
 
@@ -226,6 +334,12 @@ export function createApp() {
         res.status(403).json({error: 'AI processing consent is disabled in Settings.'});
         return;
       }
+      if (req.body?.cloudMediaConsent === false) {
+        res.status(403).json({
+          error: 'Explicit consent is required before sending images to Gemini cloud vision.',
+        });
+        return;
+      }
 
       const validated = validateBase64Payload(dataUrl, mimeType, ALLOWED_IMAGE_MIMES);
       if (!validated.ok) {
@@ -320,6 +434,12 @@ export function createApp() {
 
       if (typeof dataUrl !== 'string' || typeof mimeType !== 'string') {
         res.status(400).json({error: 'Document payload (dataUrl and mimeType) is required.'});
+        return;
+      }
+      if (req.body?.cloudMediaConsent === false) {
+        res.status(403).json({
+          error: 'Explicit consent is required before sending documents to Gemini cloud AI.',
+        });
         return;
       }
 
@@ -881,8 +1001,26 @@ export function createApp() {
       isDemo: false,
     };
 
-    store.addEvidence(ev);
-    res.status(201).json({evidence: ev});
+    const saved = store.addEvidence(ev);
+    res.status(201).json({evidence: saved});
+  });
+
+  // Ownership-verified decrypted evidence media download / preview stream
+  api.get('/evidence/:id/media', (req: PactRequest, res) => {
+    const item = store.getEvidenceById(req.pactUserId!, String(req.params.id));
+    if (!item || !item.blobId) {
+      res.status(404).json({error: 'Encrypted evidence media not found.'});
+      return;
+    }
+    const buffer = readEncryptedEvidenceBlob(req.pactUserId!, item.blobId);
+    if (!buffer) {
+      res.status(404).json({error: 'Evidence media file missing on storage.'});
+      return;
+    }
+    res.setHeader('Content-Type', item.mimeType || 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(buffer);
   });
 
   api.patch('/evidence/:id/link', (req: PactRequest, res) => {
@@ -1127,21 +1265,31 @@ export function createApp() {
       return;
     }
 
-    if ((provider === 'gmail' || provider === 'google_calendar') && !process.env.GOOGLE_OAUTH_CLIENT_ID) {
+    if (provider === 'gmail' || provider === 'google_calendar') {
+      // Never mark OAuth connectors as live "Connected" without a completed, verified OAuth grant.
       conn.status = 'Demo mode';
+      conn.authorizedScopes = [];
       conn.errorMessage =
-        'Live OAuth credentials are not configured. Connector is running in clearly labelled Demo Mode (never displays false live connected status).';
-      conn.lastSync = new Date().toISOString();
+        'Live Google OAuth authorization has not been completed. Running in clearly labelled Demo Mode with sample discovery data.';
+      conn.lastSync = null;
       store.save();
       res.json({connector: conn, demoMode: true});
       return;
     }
 
-    conn.status = 'Connected';
-    conn.errorMessage = null;
-    conn.lastSync = new Date().toISOString();
-    store.save();
-    res.json({connector: conn});
+    if (conn.implementationTier === 'live') {
+      conn.status = 'Connected';
+      conn.errorMessage = null;
+      conn.lastSync = new Date().toISOString();
+      store.save();
+      res.json({connector: conn});
+      return;
+    }
+
+    res.status(400).json({
+      error: `Connector "${conn.name}" cannot be connected directly in the web runtime.`,
+      connector: conn,
+    });
   });
 
   api.post('/connectors/:provider/sync', (req: PactRequest, res) => {
@@ -1154,10 +1302,10 @@ export function createApp() {
     }
 
     const nowIso = new Date().toISOString();
-    conn.lastSync = nowIso;
 
-    // Clearly labelled demo sync samples for Gmail / Google Calendar when live OAuth is absent
+    // Clearly labelled demo sync samples for Gmail / Google Calendar ONLY when explicitly in Demo mode
     if (provider === 'gmail' && conn.status === 'Demo mode') {
+      conn.lastSync = nowIso;
       store.save();
       res.json({
         connector: conn,
@@ -1177,6 +1325,7 @@ export function createApp() {
     }
 
     if (provider === 'google_calendar' && conn.status === 'Demo mode') {
+      conn.lastSync = nowIso;
       store.save();
       res.json({
         connector: conn,
@@ -1197,8 +1346,14 @@ export function createApp() {
       return;
     }
 
-    store.save();
-    res.json({connector: conn, syncedAt: nowIso});
+    // Refuse to report a fake successful sync for unauthenticated OAuth or native-only providers
+    res.status(409).json({
+      error:
+        provider === 'gmail' || provider === 'google_calendar'
+          ? 'Verified OAuth authorization is required for live sync. Enable Demo Mode to test sample sync.'
+          : `Live background sync is not available for ${conn.name} in the browser runtime.`,
+      connector: conn,
+    });
   });
 
   api.post('/connectors/:provider/disconnect', (req: PactRequest, res) => {
@@ -1431,6 +1586,15 @@ export function createApp() {
   });
 
   app.use('/api', api);
+
+  // Global error handler: ensures storage write failures fail loudly instead of returning 200 OK
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const message = err instanceof Error ? err.message : 'Internal server error.';
+    console.error('[PACT API ERROR]', message);
+    if (!res.headersSent) {
+      res.status(500).json({error: message});
+    }
+  });
 
   return app;
 }

@@ -18,33 +18,17 @@ import type {
   UserProfile,
 } from '../types/pact';
 
-const SESSION_KEY = 'pact_workspace_session_v1';
 const CACHE_KEY = 'pact_offline_cache_v1';
 
-export function getOrCreateSessionId(preferGuest = true): string {
-  const existing = localStorage.getItem(SESSION_KEY);
-  if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
-    return existing;
-  }
-  const random =
-    typeof crypto !== 'undefined' && crypto.randomUUID
-      ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
-      : Math.random().toString(36).slice(2, 18);
-  const id = preferGuest ? `guest-${random}` : `user-${random}`;
-  localStorage.setItem(SESSION_KEY, id);
-  return id;
+// Security: verified server-issued Bearer token is held ONLY in JS memory (never localStorage/sessionStorage).
+let inMemoryToken: string | null = null;
+
+export function setAuthToken(token: string | null): void {
+  inMemoryToken = token;
 }
 
-export function setWorkspaceSessionId(id: string): void {
-  localStorage.setItem(SESSION_KEY, id);
-}
-
-export function hasOnboarded(): boolean {
-  return localStorage.getItem('pact_onboarded_v1') === 'true';
-}
-
-export function markOnboarded(): void {
-  localStorage.setItem('pact_onboarded_v1', 'true');
+export function getAuthToken(): string | null {
+  return inMemoryToken;
 }
 
 function saveOfflineCache(key: string, value: unknown): void {
@@ -69,17 +53,24 @@ function readOfflineCache<T>(key: string): T | null {
   }
 }
 
+export function clearOfflineCache(): void {
+  try {
+    localStorage.removeItem(CACHE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 async function apiRequest<T>(path: string, init: RequestInit = {}, cacheKey?: string): Promise<T> {
-  const sessionId = getOrCreateSessionId(true);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    Authorization: `Bearer ${sessionId}`,
-    'X-Pact-Session': sessionId,
+    'X-Requested-With': 'PACT-SPA',
+    ...(inMemoryToken ? {Authorization: `Bearer ${inMemoryToken}`} : {}),
     ...(init.headers as Record<string, string> | undefined),
   };
 
   try {
-    const res = await fetch(path, {...init, headers});
+    const res = await fetch(path, {...init, headers, credentials: 'include'});
     const text = await res.text();
     const json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
     if (!res.ok) {
@@ -115,13 +106,69 @@ export interface AnalyticsSummary {
   frequentlyDelayed: Array<{party: string; count: number; totalExposure: number}>;
 }
 
+export interface AuthSessionResponse {
+  token: string;
+  expiresAt?: number;
+  user: UserProfile;
+  isGuest: boolean;
+}
+
 export const pactApi = {
+  // --- AUTHENTICATION (Server-Signed Sessions) ---
+  authMe: async (): Promise<AuthSessionResponse | null> => {
+    try {
+      const res = await apiRequest<AuthSessionResponse & {authenticated: boolean}>('/api/auth/me');
+      if (res.token) setAuthToken(res.token);
+      return res;
+    } catch {
+      return null;
+    }
+  },
+  authGuest: async (loadDemo = true): Promise<AuthSessionResponse> => {
+    const res = await apiRequest<AuthSessionResponse>('/api/auth/guest', {
+      method: 'POST',
+      body: JSON.stringify({loadDemo}),
+    });
+    setAuthToken(res.token);
+    return res;
+  },
+  authRegister: async (payload: {
+    email: string;
+    password: string;
+    displayName: string;
+  }): Promise<AuthSessionResponse> => {
+    const res = await apiRequest<AuthSessionResponse>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setAuthToken(res.token);
+    return res;
+  },
+  authLogin: async (payload: {email: string; password: string}): Promise<AuthSessionResponse> => {
+    const res = await apiRequest<AuthSessionResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setAuthToken(res.token);
+    return res;
+  },
+  authLogout: async (): Promise<void> => {
+    try {
+      await apiRequest<{loggedOut: boolean}>('/api/auth/logout', {method: 'POST'});
+    } finally {
+      setAuthToken(null);
+      clearOfflineCache();
+    }
+  },
+
   getHealth: () =>
     fetch('/api/health').then((r) => r.json()) as Promise<{
       status: string;
       capabilities: {
         geminiApiConfigured: boolean;
         localPersistence: boolean;
+        encryptedBlobStorage: boolean;
+        signedSessions: boolean;
         gmailOAuthConfigured: boolean;
         calendarOAuthConfigured: boolean;
       };
@@ -152,12 +199,24 @@ export const pactApi = {
       method: 'POST',
       body: JSON.stringify({text, sourceType}),
     }),
-  captureImage: (dataUrl: string, mimeType: string, sourceType: SourceType = 'screenshot', contextHint?: string) =>
+  captureImage: (
+    dataUrl: string,
+    mimeType: string,
+    sourceType: SourceType = 'screenshot',
+    contextHint?: string,
+    cloudMediaConsent = true,
+  ) =>
     apiRequest<CapturePipelineResponse>('/api/capture/image', {
       method: 'POST',
-      body: JSON.stringify({dataUrl, mimeType, sourceType, contextHint}),
+      body: JSON.stringify({dataUrl, mimeType, sourceType, contextHint, cloudMediaConsent}),
     }),
-  captureDocument: (payload: {dataUrl?: string; mimeType: string; textContent?: string; fileName?: string}) =>
+  captureDocument: (payload: {
+    dataUrl?: string;
+    mimeType: string;
+    textContent?: string;
+    fileName?: string;
+    cloudMediaConsent?: boolean;
+  }) =>
     apiRequest<CapturePipelineResponse>('/api/capture/document', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -227,7 +286,12 @@ export const pactApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  recordPartialFulfillment: (id: string, amountReceived: number, note?: string, transactionRef?: string) =>
+  recordPartialFulfillment: (
+    id: string,
+    amountReceived: number,
+    note?: string,
+    transactionRef?: string,
+  ) =>
     apiRequest<{commitment: Commitment}>(
       `/api/commitments/${encodeURIComponent(id)}/partial-fulfillment`,
       {
@@ -252,6 +316,18 @@ export const pactApi = {
     apiRequest<{deleted: boolean}>(`/api/evidence/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  fetchEvidenceMediaUrl: async (id: string): Promise<string | null> => {
+    const res = await fetch(`/api/evidence/${encodeURIComponent(id)}/media`, {
+      credentials: 'include',
+      headers: {
+        'X-Requested-With': 'PACT-SPA',
+        ...(inMemoryToken ? {Authorization: `Bearer ${inMemoryToken}`} : {}),
+      },
+    });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  },
 
   // Graph
   getGraph: (simulateDelayId?: string | null) =>
@@ -296,7 +372,11 @@ export const pactApi = {
 
   // Actions
   getActions: () => apiRequest<{actions: ActionDraft[]}>('/api/actions'),
-  generateAction: (commitmentId: string, actionType: ActionType, tone: 'polite' | 'firm' | 'formal' = 'polite') =>
+  generateAction: (
+    commitmentId: string,
+    actionType: ActionType,
+    tone: 'polite' | 'firm' | 'formal' = 'polite',
+  ) =>
     apiRequest<{action: ActionDraft}>('/api/actions/generate', {
       method: 'POST',
       body: JSON.stringify({commitmentId, actionType, tone}),

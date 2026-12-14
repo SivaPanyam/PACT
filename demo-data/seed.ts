@@ -122,34 +122,32 @@ export function buildDefaultConnectors(userId: string): ConnectorRecord[] {
       id: `conn-gmail-${userId}`,
       userId,
       provider: 'gmail',
-      name: 'Gmail (OAuth / Demo Import)',
+      name: 'Gmail (Demo Import / OAuth Planned)',
       purpose: 'Identify refunds, employer reimbursements, and approvals from emails.',
-      status: process.env.GOOGLE_OAUTH_CLIENT_ID ? 'Not connected' : 'Demo mode',
-      implementationTier: process.env.GOOGLE_OAUTH_CLIENT_ID ? 'requires_config' : 'demo_simulation',
-      permissionRequirements: 'Google OAuth 2.0 read-only scope (gmail.readonly) when configured, or clearly labelled Demo/Email import workflow.',
+      status: 'Not connected',
+      implementationTier: 'demo_simulation',
+      permissionRequirements: 'Requires completed Google OAuth 2.0 authorization (gmail.readonly) for live sync, or opt-in Demo Mode.',
       authorizedScopes: [],
       lastSync: null,
       syncCursor: null,
-      errorMessage: process.env.GOOGLE_OAUTH_CLIENT_ID
-        ? null
-        : 'Live Gmail OAuth credentials are not configured in this environment. Use Manual Email Import or clearly labelled Demo Sync.',
+      errorMessage:
+        'Live Gmail OAuth is not completed in this deployment. Enable clearly labelled Demo Mode to test sample email discovery.',
       privacyNote: 'Minimum read-only scope when live. Never displays a false connected status.',
     },
     {
       id: `conn-calendar-${userId}`,
       userId,
       provider: 'google_calendar',
-      name: 'Google Calendar (OAuth / Demo)',
+      name: 'Google Calendar (Demo / OAuth Planned)',
       purpose: 'Detect upcoming exams, interviews, or presentations threatened by delayed commitments.',
-      status: process.env.GOOGLE_OAUTH_CLIENT_ID ? 'Not connected' : 'Demo mode',
-      implementationTier: process.env.GOOGLE_OAUTH_CLIENT_ID ? 'requires_config' : 'demo_simulation',
-      permissionRequirements: 'Google Calendar read-only scope initially. Calendar writes require separate explicit approval.',
+      status: 'Not connected',
+      implementationTier: 'demo_simulation',
+      permissionRequirements: 'Requires completed Google Calendar OAuth authorization for live sync, or opt-in Demo Mode.',
       authorizedScopes: [],
       lastSync: null,
       syncCursor: null,
-      errorMessage: process.env.GOOGLE_OAUTH_CLIENT_ID
-        ? null
-        : 'Live Google Calendar OAuth credentials are not configured. Use Demo Calendar Sync or add events directly in the Commitment Graph.',
+      errorMessage:
+        'Live Google Calendar OAuth is not completed. Enable Demo Mode to test sample event linking or add events directly in the Graph.',
       privacyNote: 'Read-only event discovery; PACT never modifies your calendar without approval.',
     },
     {

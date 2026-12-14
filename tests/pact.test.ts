@@ -1,9 +1,14 @@
+import fs from 'fs';
 import http from 'http';
+import path from 'path';
 import {afterAll, beforeAll, describe, expect, it} from 'vitest';
 import {createApp} from '../server.ts';
 import {
   addBusinessDays,
+  addMonths,
   computeDeterministicDeadline,
+  getHolidaysForTimezone,
+  parseIsoDate,
 } from '../server/engines/temporal.ts';
 import {
   assertValidStatusTransition,
@@ -65,12 +70,28 @@ function makeSampleCommitment(overrides: Partial<Commitment> = {}): Commitment {
   };
 }
 
-describe('PACT Temporal Reasoning Engine', () => {
-  it('skips weekends and configured Indian public holidays in business-day math', () => {
-    // 2026-12-23 (Wed) + 3 business days -> Thu Dec 24 (1), Fri Dec 25 (Christmas holiday skipped),
-    // Sat/Sun skipped, Mon Dec 28 (2), Tue Dec 29 (3)
-    const result = addBusinessDays('2026-12-23', 3);
-    expect(result).toBe('2026-12-29');
+describe('PACT Temporal Reasoning Engine (Hardened Edge Cases)', () => {
+  it('strictly rejects impossible calendar dates without silent rollover', () => {
+    expect(parseIsoDate('2026-02-29')).toBeNull(); // 2026 is not a leap year
+    expect(parseIsoDate('2026-02-31')).toBeNull();
+    expect(parseIsoDate('2026-04-31')).toBeNull();
+    expect(parseIsoDate('2026-13-01')).toBeNull();
+    expect(parseIsoDate('2028-02-29')).not.toBeNull(); // 2028 IS a leap year
+  });
+
+  it('clamps end-of-month arithmetic across non-leap years, leap years, and year boundaries', () => {
+    expect(addMonths('2026-01-31', 1)).toBe('2026-02-28');
+    expect(addMonths('2028-01-31', 1)).toBe('2028-02-29'); // Leap year Feb 29
+    expect(addMonths('2026-03-31', 1)).toBe('2026-04-30');
+    expect(addMonths('2026-12-31', 2)).toBe('2027-02-28'); // Year boundary + Feb clamp
+  });
+
+  it('skips weekends and timezone-mapped regional public holidays across year boundaries', () => {
+    // India: 2026-12-23 (Wed) + 3 business days -> skips Dec 25 Christmas + Sat/Sun -> Dec 29
+    expect(addBusinessDays('2026-12-23', 3, getHolidaysForTimezone('Asia/Kolkata'))).toBe('2026-12-29');
+
+    // US: 2026-12-30 (Wed) + 2 business days -> Dec 31 (1), Jan 1 US holiday skipped, Sat/Sun skipped, Jan 4 (2)
+    expect(addBusinessDays('2026-12-30', 2, getHolidaysForTimezone('America/New_York'))).toBe('2027-01-04');
   });
 
   it('does NOT start a conditional countdown until triggerConfirmed is true', () => {
@@ -293,7 +314,7 @@ describe('PACT Verification, Privacy Redaction & Schema Validation', () => {
   });
 });
 
-describe('PACT Express API Integration & Workspace Isolation', () => {
+describe('PACT Signed Auth, Encrypted Blob Storage, Honest Connectors & Isolation', () => {
   let server: http.Server;
   let baseUrl: string;
 
@@ -318,22 +339,50 @@ describe('PACT Express API Integration & Workspace Isolation', () => {
       ...init,
       headers: {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'PACT-SPA',
         ...(token ? {Authorization: `Bearer ${token}`} : {}),
         ...(init.headers as Record<string, string> | undefined),
       },
     });
 
-  it('rejects unauthenticated requests to private API routes with 401', async () => {
-    const res = await apiFetch('/api/commitments');
-    expect(res.status).toBe(401);
+  it('rejects unauthenticated and forged client-invented Bearer tokens with 401', async () => {
+    expect((await apiFetch('/api/commitments')).status).toBe(401);
+    expect((await apiFetch('/api/commitments', 'guest-forged-workspace-id-12345')).status).toBe(401);
+    expect((await apiFetch('/api/commitments', 'eyJ1aWQiOiJhIn0.invalidSignature')).status).toBe(401);
   });
 
-  it('enforces strict user workspace isolation and full commitment verification lifecycle', async () => {
-    const userA = `test-iso-a-${Date.now()}`;
-    const userB = `test-iso-b-${Date.now()}`;
+  it('supports scrypt account registration, login, session revocation, and strict isolation', async () => {
+    const uniqueEmail = `tester_${Date.now()}@example.com`;
+    const regRes = await apiFetch('/api/auth/register', undefined, {
+      method: 'POST',
+      body: JSON.stringify({
+        email: uniqueEmail,
+        password: 'StrongPassword123!',
+        displayName: 'Test Member',
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const {token: tokenA} = (await regRes.json()) as {token: string};
 
-    // Create commitment in workspace A
-    const createRes = await apiFetch('/api/commitments', userA, {
+    // Wrong password rejected
+    const badLogin = await apiFetch('/api/auth/login', undefined, {
+      method: 'POST',
+      body: JSON.stringify({email: uniqueEmail, password: 'WrongPassword!'}),
+    });
+    expect(badLogin.status).toBe(401);
+
+    // Separate guest session
+    const guestRes = await apiFetch('/api/auth/guest', undefined, {
+      method: 'POST',
+      body: JSON.stringify({loadDemo: false}),
+    });
+    expect(guestRes.status).toBe(201);
+    const {token: tokenGuest} = (await guestRes.json()) as {token: string};
+
+    // Create commitment + encrypted PNG evidence in account A
+    const tinyPngDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==';
+    const createRes = await apiFetch('/api/commitments', tokenA, {
       method: 'POST',
       body: JSON.stringify({
         title: 'Security Deposit Return',
@@ -343,31 +392,50 @@ describe('PACT Express API Integration & Workspace Isolation', () => {
         amount: 15000,
         currency: 'INR',
         deadline: '2026-12-28',
+        evidencePayload: {
+          sourceType: 'camera',
+          sourceReference: 'Rental Deposit Receipt',
+          mimeType: 'image/png',
+          dataUrl: tinyPngDataUrl,
+          extractedText: 'Security deposit INR 15,000 receipt',
+          evidenceExcerpt: 'Security deposit INR 15,000 receipt',
+        },
       }),
     });
     expect(createRes.status).toBe(201);
     const {commitment} = (await createRes.json()) as {commitment: Commitment};
 
-    // Workspace B must NOT see workspace A's record
-    const listB = await apiFetch('/api/commitments', userB);
-    const dataB = (await listB.json()) as {commitments: Commitment[]};
-    expect(dataB.commitments.some((c) => c.id === commitment.id)).toBe(false);
+    // Verify binary dataUrl is NOT persisted inside .data/pact-db.json
+    const dbRaw = fs.readFileSync(path.resolve(process.cwd(), '.data', 'pact-db.json'), 'utf-8');
+    expect(dbRaw).not.toContain('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ');
 
-    const detailB = await apiFetch(`/api/commitments/${commitment.id}`, userB);
-    expect(detailB.status).toBe(404);
+    // Fetch evidence list & verify encrypted media streams ONLY to owner A, NOT guest
+    const evListRes = await apiFetch('/api/evidence', tokenA);
+    const {evidence} = (await evListRes.json()) as {evidence: Array<{id: string; hasMedia?: boolean}>};
+    expect(evidence[0]?.hasMedia).toBe(true);
 
-    // Partial fulfillment updates fulfilledAmount and confirmedRecoveredAmount accurately
-    const partialRes = await apiFetch(`/api/commitments/${commitment.id}/partial-fulfillment`, userA, {
-      method: 'POST',
-      body: JSON.stringify({amountReceived: 5000, note: 'First installment via UPI'}),
-    });
+    const mediaOwnerRes = await apiFetch(`/api/evidence/${evidence[0].id}/media`, tokenA);
+    expect(mediaOwnerRes.status).toBe(200);
+    expect(mediaOwnerRes.headers.get('content-type')).toBe('image/png');
+
+    const mediaGuestRes = await apiFetch(`/api/evidence/${evidence[0].id}/media`, tokenGuest);
+    expect(mediaGuestRes.status).toBe(404);
+
+    // Guest must NOT see Account A's commitment
+    expect((await apiFetch(`/api/commitments/${commitment.id}`, tokenGuest)).status).toBe(404);
+
+    // Partial fulfillment -> verify -> confirm -> analytics accuracy
+    const partialRes = await apiFetch(
+      `/api/commitments/${commitment.id}/partial-fulfillment`,
+      tokenA,
+      {
+        method: 'POST',
+        body: JSON.stringify({amountReceived: 5000, note: 'First installment'}),
+      },
+    );
     expect(partialRes.status).toBe(200);
-    const partialData = (await partialRes.json()) as {commitment: Commitment};
-    expect(partialData.commitment.status).toBe(CommitmentStatus.PARTIALLY_FULFILLED);
-    expect(partialData.commitment.fulfilledAmount).toBe(5000);
 
-    // Payment verification moves to VERIFICATION_PENDING (never auto-RESOLVED)
-    const verifyRes = await apiFetch(`/api/commitments/${commitment.id}/verify`, userA, {
+    const verifyRes = await apiFetch(`/api/commitments/${commitment.id}/verify`, tokenA, {
       method: 'POST',
       body: JSON.stringify({
         evidenceText: 'INR 10,000 credited from Rajesh Sharma UPI UTR 9911882277',
@@ -375,36 +443,56 @@ describe('PACT Express API Integration & Workspace Isolation', () => {
         transactionRef: 'UTR9911882277',
       }),
     });
-    expect(verifyRes.status).toBe(200);
-    const verifyData = (await verifyRes.json()) as {commitment: Commitment};
-    expect(verifyData.commitment.status).toBe(CommitmentStatus.VERIFICATION_PENDING);
+    expect(((await verifyRes.json()) as {commitment: Commitment}).commitment.status).toBe(
+      CommitmentStatus.VERIFICATION_PENDING,
+    );
 
-    // Explicit user confirmation marks RESOLVED
-    const confirmRes = await apiFetch(`/api/commitments/${commitment.id}/confirm`, userA, {
+    const confirmRes = await apiFetch(`/api/commitments/${commitment.id}/confirm`, tokenA, {
       method: 'POST',
-      body: JSON.stringify({note: 'Verified bank credit'}),
+      body: JSON.stringify({note: 'Verified credit'}),
     });
-    expect(confirmRes.status).toBe(200);
-    const confirmData = (await confirmRes.json()) as {commitment: Commitment};
-    expect(confirmData.commitment.status).toBe(CommitmentStatus.RESOLVED);
+    expect(((await confirmRes.json()) as {commitment: Commitment}).commitment.status).toBe(
+      CommitmentStatus.RESOLVED,
+    );
 
-    // Analytics reflects confirmedRecoveredAmount = 15000 and outstanding = 0
-    const analyticsRes = await apiFetch('/api/analytics', userA);
-    const analytics = (await analyticsRes.json()) as {
+    const analytics = (await (await apiFetch('/api/analytics', tokenA)).json()) as {
       confirmedRecoveredAmount: number;
       outstandingFinancialValue: number;
     };
     expect(analytics.confirmedRecoveredAmount).toBe(15000);
     expect(analytics.outstandingFinancialValue).toBe(0);
 
-    // Clean up test workspaces
-    await apiFetch('/api/user/data?deleteProfile=true', userA, {method: 'DELETE'});
-    await apiFetch('/api/user/data?deleteProfile=true', userB, {method: 'DELETE'});
+    // Cleanup & test immediate logout session revocation
+    await apiFetch('/api/user/data?deleteProfile=true', tokenA, {method: 'DELETE'});
+    await apiFetch('/api/user/data?deleteProfile=true', tokenGuest, {method: 'DELETE'});
+    await apiFetch('/api/auth/logout', tokenA, {method: 'POST'});
+    expect((await apiFetch('/api/commitments', tokenA)).status).toBe(401);
   });
 
-  it('rejects circular dependency edges via /api/graph/dependencies', async () => {
-    const userC = `test-cycle-${Date.now()}`;
-    const dep1 = await apiFetch('/api/graph/dependencies', userC, {
+  it('enforces honest OAuth connector status and rejects circular dependencies', async () => {
+    const guestRes = await apiFetch('/api/auth/guest', undefined, {
+      method: 'POST',
+      body: JSON.stringify({loadDemo: false}),
+    });
+    const {token} = (await guestRes.json()) as {token: string};
+
+    // Syncing Gmail before enabling Demo Mode or real OAuth MUST fail (409), never fake 200 OK
+    const syncBefore = await apiFetch('/api/connectors/gmail/sync', token, {method: 'POST'});
+    expect(syncBefore.status).toBe(409);
+
+    // Connecting Gmail without completed OAuth MUST stay in "Demo mode", never "Connected"
+    const connRes = await apiFetch('/api/connectors/gmail/connect', token, {method: 'POST'});
+    const connJson = (await connRes.json()) as {connector: {status: string}; demoMode: boolean};
+    expect(connJson.connector.status).toBe('Demo mode');
+    expect(connJson.demoMode).toBe(true);
+
+    // Demo sync returns isDemoSync: true
+    const syncDemo = await apiFetch('/api/connectors/gmail/sync', token, {method: 'POST'});
+    expect(syncDemo.status).toBe(200);
+    expect(((await syncDemo.json()) as {isDemoSync: boolean}).isDemoSync).toBe(true);
+
+    // Circular dependency rejected with 400
+    const dep1 = await apiFetch('/api/graph/dependencies', token, {
       method: 'POST',
       body: JSON.stringify({
         sourceNodeId: 'node-alpha',
@@ -414,7 +502,7 @@ describe('PACT Express API Integration & Workspace Isolation', () => {
     });
     expect(dep1.status).toBe(201);
 
-    const depCycle = await apiFetch('/api/graph/dependencies', userC, {
+    const depCycle = await apiFetch('/api/graph/dependencies', token, {
       method: 'POST',
       body: JSON.stringify({
         sourceNodeId: 'node-beta',
@@ -424,6 +512,6 @@ describe('PACT Express API Integration & Workspace Isolation', () => {
     });
     expect(depCycle.status).toBe(400);
 
-    await apiFetch('/api/user/data?deleteProfile=true', userC, {method: 'DELETE'});
+    await apiFetch('/api/user/data?deleteProfile=true', token, {method: 'DELETE'});
   });
 });

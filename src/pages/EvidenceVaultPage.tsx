@@ -14,6 +14,7 @@ export const EvidenceVaultPage: React.FC<EvidenceVaultPageProps> = ({commitments
   const [query, setQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState('all');
   const [previewItem, setPreviewItem] = useState<EvidenceItem | null>(null);
+  const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null);
 
   const load = async () => {
     const res = await pactApi.getEvidence();
@@ -23,6 +24,25 @@ export const EvidenceVaultPage: React.FC<EvidenceVaultPageProps> = ({commitments
   useEffect(() => {
     void load();
   }, []);
+
+  useEffect(() => {
+    let revokedUrl: string | null = null;
+    setPreviewMediaUrl(null);
+    if (!previewItem) return;
+    if (previewItem.hasMedia || previewItem.blobId) {
+      void pactApi.fetchEvidenceMediaUrl(previewItem.id).then((url) => {
+        if (url) {
+          revokedUrl = url;
+          setPreviewMediaUrl(url);
+        }
+      });
+    } else if (previewItem.dataUrl) {
+      setPreviewMediaUrl(previewItem.dataUrl);
+    }
+    return () => {
+      if (revokedUrl) URL.revokeObjectURL(revokedUrl);
+    };
+  }, [previewItem]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -49,13 +69,17 @@ export const EvidenceVaultPage: React.FC<EvidenceVaultPageProps> = ({commitments
     await onMutated();
   };
 
-  const handleDownload = (ev: EvidenceItem) => {
-    if (ev.dataUrl) {
-      const a = document.createElement('a');
-      a.href = ev.dataUrl;
-      a.download = ev.fileName || `${ev.id}.png`;
-      a.click();
-      return;
+  const handleDownload = async (ev: EvidenceItem) => {
+    if (ev.hasMedia || ev.blobId) {
+      const url = await pactApi.fetchEvidenceMediaUrl(ev.id);
+      if (url) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = ev.fileName || `${ev.id}.png`;
+        a.click();
+        URL.revokeObjectURL(url);
+        return;
+      }
     }
     const blob = new Blob(
       [
@@ -172,7 +196,7 @@ export const EvidenceVaultPage: React.FC<EvidenceVaultPageProps> = ({commitments
                         <span>Preview</span>
                       </button>
                       <button
-                        onClick={() => handleDownload(ev)}
+                        onClick={() => void handleDownload(ev)}
                         className="min-h-[36px] px-2.5 rounded-lg hover:bg-[#EDF5F1] dark:hover:bg-[#1A352C] text-[#445B53] dark:text-[#A4B8B0] flex items-center gap-1"
                       >
                         <Download className="w-3.5 h-3.5" />
@@ -212,12 +236,19 @@ export const EvidenceVaultPage: React.FC<EvidenceVaultPageProps> = ({commitments
                 <X className="w-4 h-4" />
               </button>
             </div>
-            {previewItem.dataUrl && previewItem.mimeType?.startsWith('image/') && (
-              <img
-                src={previewItem.dataUrl}
-                alt={previewItem.sourceReference}
-                className="w-full max-h-80 object-contain rounded-xl border border-[#DCE4DF]"
-              />
+            {previewMediaUrl && previewItem.mimeType?.startsWith('image/') && (
+              <div className="space-y-1.5">
+                <img
+                  src={previewMediaUrl}
+                  alt={previewItem.sourceReference}
+                  className="w-full max-h-80 object-contain rounded-xl border border-[#DCE4DF]"
+                />
+                {previewItem.hasMedia && (
+                  <p className="text-[11px] text-[#15803D] dark:text-emerald-400">
+                    Decrypted on-demand from private AES-256-GCM evidence storage.
+                  </p>
+                )}
+              </div>
             )}
             <div className="rounded-xl bg-[#F5F7F5] dark:bg-[#0F1D18] p-4 text-xs whitespace-pre-wrap leading-relaxed">
               {previewItem.extractedText}

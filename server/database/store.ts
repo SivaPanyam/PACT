@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -17,8 +18,22 @@ import {buildDefaultConnectors, generateDemoDataset} from '../../demo-data/seed.
 import {getDownstreamActivityLabelsForCommitment} from '../engines/dependency.ts';
 import {assessCommitmentRisk} from '../engines/risk.ts';
 import {daysUntilDeadline} from '../engines/temporal.ts';
+import {
+  deleteAllUserBlobs,
+  deleteEncryptedEvidenceBlob,
+  writeEncryptedEvidenceBlob,
+} from './blobStorage.ts';
+
+export interface AuthAccountRecord {
+  userId: string;
+  email: string;
+  displayName: string;
+  passwordHash: string;
+  createdAt: string;
+}
 
 export interface PactDatabaseShape {
+  accounts: AuthAccountRecord[];
   users: UserProfile[];
   commitments: Commitment[];
   evidence: EvidenceItem[];
@@ -36,6 +51,7 @@ const DB_FILE = path.join(DATA_DIR, 'pact-db.json');
 
 function emptyDb(): PactDatabaseShape {
   return {
+    accounts: [],
     users: [],
     commitments: [],
     evidence: [],
@@ -72,19 +88,60 @@ class PactStore {
     return emptyDb();
   }
 
+  /**
+   * Atomically persists structured metadata to disk.
+   * Propagates persistence errors loudly so API callers never report false success.
+   */
   public save(): void {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, {recursive: true, mode: 0o700});
+    }
+    const tmp = `${DB_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, {recursive: true});
-      }
-      const tmp = `${DB_FILE}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf-8');
+      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), {encoding: 'utf-8', mode: 0o600});
       fs.renameSync(tmp, DB_FILE);
     } catch (err) {
-      console.error('Failed to persist store:', err);
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw new Error(
+        `Persistence write failed: ${err instanceof Error ? err.message : 'unknown filesystem error'}`,
+      );
     }
   }
 
+  // --- AUTH ACCOUNTS ---
+  public findAccountByEmail(email: string): AuthAccountRecord | undefined {
+    const normalized = email.trim().toLowerCase();
+    return this.data.accounts.find((a) => a.email === normalized);
+  }
+
+  public createAccount(params: {
+    email: string;
+    displayName: string;
+    passwordHash: string;
+  }): AuthAccountRecord {
+    const normalized = params.email.trim().toLowerCase();
+    if (this.findAccountByEmail(normalized)) {
+      throw new Error('An account with this email already exists.');
+    }
+    const account: AuthAccountRecord = {
+      userId: `acct_${crypto.randomBytes(10).toString('hex')}`,
+      email: normalized,
+      displayName: params.displayName.trim().slice(0, 80) || 'PACT Member',
+      passwordHash: params.passwordHash,
+      createdAt: new Date().toISOString(),
+    };
+    this.data.accounts.push(account);
+    const user = this.ensureUser(account.userId, false, account.displayName);
+    user.email = account.email;
+    this.save();
+    return account;
+  }
+
+  // --- USERS & PREFERENCES ---
   public ensureUser(userId: string, isGuest: boolean, displayName?: string): UserProfile {
     let user = this.data.users.find((u) => u.id === userId);
     if (!user) {
@@ -128,7 +185,7 @@ class PactStore {
     userId: string,
     patch: Partial<UserProfile['preferences']> & {displayName?: string},
   ): UserProfile {
-    const user = this.ensureUser(userId, userId.startsWith('guest-'));
+    const user = this.ensureUser(userId, userId.startsWith('guest_'));
     if (patch.displayName && patch.displayName.trim()) {
       user.displayName = patch.displayName.trim().slice(0, 80);
     }
@@ -148,7 +205,6 @@ class PactStore {
     const userEvents = this.data.events.filter((e) => e.userId === userId);
 
     for (const c of userCommitments) {
-      // Automatically derive OVERDUE when ACTIVE/AT_RISK deadline has passed
       if (
         (c.status === CommitmentStatus.ACTIVE || c.status === CommitmentStatus.AT_RISK) &&
         c.deadline
@@ -191,11 +247,10 @@ class PactStore {
   }
 
   public loadDemoDataForUser(userId: string, replaceExisting = false): void {
-    const user = this.ensureUser(userId, userId.startsWith('guest-'));
+    const user = this.ensureUser(userId, userId.startsWith('guest_'));
     if (replaceExisting) {
       this.clearUserRecords(userId, false);
     } else {
-      // Remove any prior demo records only so real user records are never mixed silently
       this.data.commitments = this.data.commitments.filter((c) => !(c.userId === userId && c.isDemo));
       this.data.evidence = this.data.evidence.filter((e) => !(e.userId === userId && e.isDemo));
       this.data.customNodes = this.data.customNodes.filter((n) => !(n.userId === userId && n.isDemo));
@@ -203,7 +258,6 @@ class PactStore {
     }
 
     const demo = generateDemoDataset(userId, user.preferences.timezone);
-    // Prefix IDs per userId so isolated guest workspaces never collide
     const prefix = `${userId.slice(0, 12)}_`;
     const remapCommitmentId = (id: string) => `${prefix}${id}`;
     const remapNodeId = (id: string) =>
@@ -250,6 +304,7 @@ class PactStore {
   }
 
   public clearUserRecords(userId: string, deleteProfile = false): void {
+    deleteAllUserBlobs(userId);
     this.data.commitments = this.data.commitments.filter((c) => c.userId !== userId);
     this.data.evidence = this.data.evidence.filter((e) => e.userId !== userId);
     this.data.customNodes = this.data.customNodes.filter((n) => n.userId !== userId);
@@ -260,11 +315,12 @@ class PactStore {
     if (deleteProfile) {
       this.data.connectors = this.data.connectors.filter((c) => c.userId !== userId);
       this.data.users = this.data.users.filter((u) => u.id !== userId);
+      this.data.accounts = this.data.accounts.filter((a) => a.userId !== userId);
     }
     this.save();
   }
 
-  // Scoped getters & mutators
+  // --- SCOPED GETTERS & MUTATORS ---
   public getCommitments(userId: string): Commitment[] {
     return this.data.commitments
       .filter((c) => c.userId === userId)
@@ -304,18 +360,48 @@ class PactStore {
       .sort((a, b) => b.capturedAt.localeCompare(a.capturedAt));
   }
 
-  public addEvidence(ev: EvidenceItem): void {
-    this.data.evidence.unshift(ev);
-    if (ev.commitmentId) {
-      this.recalculateUserRisks(ev.userId);
+  public getEvidenceById(userId: string, id: string): EvidenceItem | undefined {
+    return this.data.evidence.find((e) => e.userId === userId && e.id === id);
+  }
+
+  /**
+   * Stores uploaded evidence metadata in the DB while offloading binary media
+   * into AES-256-GCM encrypted files under .data/evidence-blobs/<userId>/.
+   */
+  public addEvidence(ev: EvidenceItem): EvidenceItem {
+    const sanitized: EvidenceItem = {...ev};
+
+    if (sanitized.dataUrl && sanitized.dataUrl.startsWith('data:')) {
+      const stored = writeEncryptedEvidenceBlob(
+        sanitized.userId,
+        sanitized.dataUrl,
+        sanitized.mimeType || 'application/octet-stream',
+      );
+      sanitized.blobId = stored.blobId;
+      sanitized.mimeType = stored.mimeType;
+      sanitized.byteLength = stored.byteLength;
+      sanitized.hasMedia = true;
+      sanitized.dataUrl = null; // Never store raw binary data URLs inside pact-db.json
+    } else {
+      sanitized.hasMedia = Boolean(sanitized.blobId);
+      sanitized.dataUrl = null;
+    }
+
+    this.data.evidence.unshift(sanitized);
+    if (sanitized.commitmentId) {
+      this.recalculateUserRisks(sanitized.userId);
     } else {
       this.save();
     }
+    return sanitized;
   }
 
   public deleteEvidence(userId: string, id: string): boolean {
     const target = this.data.evidence.find((e) => e.userId === userId && e.id === id);
     if (!target) return false;
+    if (target.blobId) {
+      deleteEncryptedEvidenceBlob(userId, target.blobId);
+    }
     this.data.evidence = this.data.evidence.filter((e) => !(e.userId === userId && e.id === id));
     this.recalculateUserRisks(userId);
     return true;
@@ -370,7 +456,7 @@ class PactStore {
   }
 
   public getConnectors(userId: string): ConnectorRecord[] {
-    this.ensureUser(userId, userId.startsWith('guest-'));
+    this.ensureUser(userId, userId.startsWith('guest_'));
     return this.data.connectors.filter((c) => c.userId === userId);
   }
 
@@ -422,7 +508,11 @@ class PactStore {
       exportedAt: new Date().toISOString(),
       profile: this.getUser(userId) ?? null,
       commitments: this.getCommitments(userId),
-      evidence: this.getEvidence(userId).map((e) => ({...e, dataUrl: e.dataUrl ? '[OMITTED_BINARY_PREVIEW]' : null})),
+      evidence: this.getEvidence(userId).map((e) => ({
+        ...e,
+        dataUrl: null,
+        mediaStoredEncrypted: Boolean(e.blobId),
+      })),
       dependencies: this.getDependencies(userId),
       customNodes: this.getCustomNodes(userId),
       events: this.getEvents(userId),

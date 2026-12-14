@@ -21,6 +21,7 @@ import {
   type SourceType,
 } from '../types/pact';
 import {generateSampleReceiptPngDataUrl} from '../utils/format';
+import {ImageRedactionEditor} from '../components/ImageRedactionEditor';
 
 export type CaptureTab = 'camera' | 'voice' | 'screenshot' | 'document' | 'text';
 
@@ -62,6 +63,9 @@ export const SmartCapturePage: React.FC<SmartCapturePageProps> = ({
   const [mode, setMode] = useState<CaptureTab>(initialMode);
   const [textInput, setTextInput] = useState(initialSharedText);
   const [previewDataUrl, setPreviewDataUrl] = useState<string | null>(null);
+  const [redactedDataUrl, setRedactedDataUrl] = useState<string | null>(null);
+  const [redactionBoxCount, setRedactionBoxCount] = useState(0);
+  const [cloudMediaConsent, setCloudMediaConsent] = useState(true);
   const [previewMime, setPreviewMime] = useState<string>('image/png');
   const [fileName, setFileName] = useState<string | null>(null);
   const [documentText, setDocumentText] = useState<string | null>(null);
@@ -279,24 +283,46 @@ export const SmartCapturePage: React.FC<SmartCapturePageProps> = ({
       }
       await runPipeline(() => pactApi.captureAudio({transcript: voiceTranscript}));
     } else if (mode === 'camera' || mode === 'screenshot') {
-      if (!previewDataUrl) {
+      const payloadUrl = redactedDataUrl || previewDataUrl;
+      if (!payloadUrl) {
         setErrorMsg('Capture a photo, upload an image, or click "Load Sample Receipt" first.');
         return;
       }
+      if (!cloudMediaConsent) {
+        setErrorMsg('Please confirm cloud AI media processing consent below before uploading an image.');
+        return;
+      }
+      const uploadMime = redactionBoxCount > 0 ? 'image/png' : previewMime;
       await runPipeline(() =>
-        pactApi.captureImage(previewDataUrl, previewMime, mode === 'camera' ? 'camera' : 'screenshot'),
+        pactApi.captureImage(
+          payloadUrl,
+          uploadMime,
+          mode === 'camera' ? 'camera' : 'screenshot',
+          redactionBoxCount > 0
+            ? `User masked ${redactionBoxCount} sensitive region(s) locally before upload.`
+            : undefined,
+          cloudMediaConsent,
+        ),
       );
     } else if (mode === 'document') {
-      if (!previewDataUrl && !documentText) {
+      const payloadUrl =
+        previewMime.startsWith('image/') && redactedDataUrl ? redactedDataUrl : previewDataUrl;
+      if (!payloadUrl && !documentText) {
         setErrorMsg('Upload a PDF, image, or TXT document first.');
+        return;
+      }
+      if (payloadUrl && !cloudMediaConsent) {
+        setErrorMsg('Please confirm cloud AI document processing consent below before uploading.');
         return;
       }
       await runPipeline(() =>
         pactApi.captureDocument({
-          dataUrl: previewDataUrl ?? undefined,
-          mimeType: previewMime,
+          dataUrl: payloadUrl ?? undefined,
+          mimeType:
+            previewMime.startsWith('image/') && redactionBoxCount > 0 ? 'image/png' : previewMime,
           textContent: documentText ?? undefined,
           fileName: fileName ?? undefined,
+          cloudMediaConsent,
         }),
       );
     }
@@ -341,8 +367,11 @@ export const SmartCapturePage: React.FC<SmartCapturePageProps> = ({
           sourceType,
           sourceReference: fileName || `${mode} capture`,
           fileName,
-          mimeType: previewMime,
-          dataUrl: previewDataUrl && previewDataUrl.length < 4_000_000 ? previewDataUrl : null,
+          mimeType: redactionBoxCount > 0 ? 'image/png' : previewMime,
+          dataUrl:
+            (redactedDataUrl || previewDataUrl) && (redactedDataUrl || previewDataUrl)!.length < 4_000_000
+              ? redactedDataUrl || previewDataUrl
+              : null,
           extractedText: pipelineResult?.extractedText || draft.evidence_excerpt,
           evidenceExcerpt: draft.evidence_excerpt,
         },
@@ -453,14 +482,14 @@ export const SmartCapturePage: React.FC<SmartCapturePageProps> = ({
             )}
 
             {previewDataUrl && (
-              <div className="pt-2">
-                <img
-                  src={previewDataUrl}
-                  alt="Captured receipt preview"
-                  className="max-h-72 rounded-xl border border-[#DCE4DF] dark:border-[#243E35] object-contain"
-                />
-                <p className="mt-1.5 text-xs text-[#64748B]">{fileName}</p>
-              </div>
+              <ImageRedactionEditor
+                sourceDataUrl={previewDataUrl}
+                fileName={fileName}
+                onRedactedChange={(url, count) => {
+                  setRedactedDataUrl(url);
+                  setRedactionBoxCount(count);
+                }}
+              />
             )}
           </div>
         )}
@@ -551,10 +580,13 @@ export const SmartCapturePage: React.FC<SmartCapturePageProps> = ({
             </label>
 
             {previewDataUrl && (
-              <img
-                src={previewDataUrl}
-                alt="Screenshot preview"
-                className="max-h-72 rounded-xl border border-[#DCE4DF] dark:border-[#243E35] object-contain"
+              <ImageRedactionEditor
+                sourceDataUrl={previewDataUrl}
+                fileName={fileName}
+                onRedactedChange={(url, count) => {
+                  setRedactedDataUrl(url);
+                  setRedactionBoxCount(count);
+                }}
               />
             )}
           </div>
@@ -636,6 +668,26 @@ export const SmartCapturePage: React.FC<SmartCapturePageProps> = ({
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>{errorMsg}</span>
           </div>
+        )}
+
+        {(mode === 'camera' || mode === 'screenshot' || (mode === 'document' && previewDataUrl)) && (
+          <label className="flex items-start gap-3 rounded-xl bg-[#F5F7F5] dark:bg-[#0F1C18] border border-[#DCE4DF] dark:border-[#1F352E] p-3.5 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={cloudMediaConsent}
+              onChange={(e) => setCloudMediaConsent(e.target.checked)}
+              className="mt-0.5 w-4 h-4 accent-[#123D32] shrink-0"
+            />
+            <span className="text-[#445B53] dark:text-[#B4C6BE]">
+              <strong className="text-[#172B24] dark:text-[#ECF3F0]">
+                Cloud AI media consent:
+              </strong>{' '}
+              I confirm sensitive details are masked above (if any) and consent to sending this{' '}
+              {redactionBoxCount > 0 ? 'redacted ' : ''}
+              file to Google Gemini for structured commitment extraction. Saved files are encrypted
+              at rest (AES-256-GCM).
+            </span>
+          </label>
         )}
 
         <div className="pt-2 flex justify-end">

@@ -4,6 +4,7 @@ import {
   Database,
   Download,
   Globe,
+  LogOut,
   RefreshCw,
   Shield,
   Smartphone,
@@ -19,6 +20,7 @@ interface SettingsPageProps {
   onLoadDemo: () => Promise<void>;
   onResetDemo: () => Promise<void>;
   onDataCleared: () => Promise<void>;
+  onSignOut: () => Promise<void>;
 }
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({
@@ -27,6 +29,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onLoadDemo,
   onResetDemo,
   onDataCleared,
+  onSignOut,
 }) => {
   const {isInstallable, isInstalled, install} = usePWAInstall();
   const [displayName, setDisplayName] = useState(user?.displayName ?? 'Guest Workspace');
@@ -291,8 +294,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
 
         <p className="text-xs text-[#64748B] dark:text-[#94ACA3]">
-          Storage mode: Workspace-isolated persistent local server store (`.data/pact-db.json`) with
-          browser offline cache.
+          Session: {user?.isGuest ? 'Isolated signed guest session' : `Authenticated account (${user?.email ?? 'local'})`} ·
+          Media storage: Private AES-256-GCM encrypted evidence files separated from metadata.
         </p>
 
         <div className="flex flex-wrap gap-2.5">
@@ -356,6 +359,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export full workspace JSON</span>
+          </button>
+
+          <button
+            disabled={busyAction !== null}
+            onClick={() => void onSignOut()}
+            className="min-h-[42px] px-4 py-2 rounded-xl border border-[#DCE4DF] dark:border-[#243E35] text-xs font-semibold flex items-center gap-2"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Sign out &amp; revoke session</span>
           </button>
 
           {!confirmDelete ? (

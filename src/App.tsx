@@ -15,14 +15,7 @@ import {AnalyticsPage} from './pages/AnalyticsPage';
 import {ConnectorsPage} from './pages/ConnectorsPage';
 import {EvaluationsPage} from './pages/EvaluationsPage';
 import {SettingsPage} from './pages/SettingsPage';
-import {
-  getOrCreateSessionId,
-  hasOnboarded,
-  markOnboarded,
-  pactApi,
-  setWorkspaceSessionId,
-  type AnalyticsSummary,
-} from './services/api';
+import {pactApi, type AnalyticsSummary} from './services/api';
 import type {AppNotification, Commitment, UserProfile} from './types/pact';
 
 class ErrorBoundary extends Component<
@@ -62,7 +55,8 @@ class ErrorBoundary extends Component<
 }
 
 export default function App() {
-  const [onboarded, setOnboarded] = useState<boolean>(() => hasOnboarded());
+  const [authenticated, setAuthenticated] = useState(false);
+  const [checkingSession, setCheckingSession] = useState(true);
   const [route, setRoute] = useState<PactRoute>('home');
   const [selectedCommitmentId, setSelectedCommitmentId] = useState<string | null>(null);
   const [captureMode, setCaptureMode] = useState<CaptureTab>('camera');
@@ -77,7 +71,7 @@ export default function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [dailySummary, setDailySummary] = useState<string>('');
   const [summaryLoading, setSummaryLoading] = useState(false);
-  const [bootstrapping, setBootstrapping] = useState(true);
+  const [bootstrapping, setBootstrapping] = useState(false);
 
   // Sync Tailwind v4 dark class on <html>
   useEffect(() => {
@@ -85,15 +79,13 @@ export default function App() {
     document.documentElement.classList.toggle('dark', theme === 'dark');
   }, [user?.preferences.theme]);
 
-  // Handle PWA Web Share Target incoming query parameters
+  // Capture incoming PWA Web Share Target parameters
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const sharedText = [params.get('title'), params.get('text'), params.get('url')]
       .filter(Boolean)
       .join(' — ');
     if (params.get('capture') === 'shared' && sharedText) {
-      markOnboarded();
-      setOnboarded(true);
       setSharedCaptureText(sharedText);
       setCaptureMode('text');
       setRoute('capture');
@@ -102,7 +94,6 @@ export default function App() {
   }, []);
 
   const refreshWorkspace = useCallback(async () => {
-    getOrCreateSessionId(true);
     const [profileRes, commRes, analyticsRes, notifRes] = await Promise.all([
       pactApi.getProfile(),
       pactApi.getCommitments(),
@@ -129,50 +120,69 @@ export default function App() {
     }
   }, []);
 
+  // Verify existing HttpOnly signed session on initial load (no localStorage credentials)
   useEffect(() => {
-    if (!onboarded) {
-      setBootstrapping(false);
-      return;
-    }
     let active = true;
-    setBootstrapping(true);
-    void refreshWorkspace()
-      .then(() => {
-        if (active) {
-          void refreshSummary();
+    void pactApi
+      .authMe()
+      .then(async (session) => {
+        if (!active) return;
+        if (session) {
+          setUser(session.user);
+          setAuthenticated(true);
+          setBootstrapping(true);
+          try {
+            await refreshWorkspace();
+            void refreshSummary();
+          } finally {
+            if (active) setBootstrapping(false);
+          }
         }
       })
       .finally(() => {
-        if (active) setBootstrapping(false);
+        if (active) setCheckingSession(false);
       });
     return () => {
       active = false;
     };
-  }, [onboarded, refreshWorkspace, refreshSummary]);
+  }, [refreshWorkspace, refreshSummary]);
 
   const handleEnterGuest = async (loadDemo: boolean) => {
-    getOrCreateSessionId(true);
-    if (loadDemo) {
-      await pactApi.loadDemoData(false);
-    }
-    markOnboarded();
-    setOnboarded(true);
+    const session = await pactApi.authGuest(loadDemo);
+    setUser(session.user);
+    setAuthenticated(true);
     await refreshWorkspace();
     void refreshSummary();
   };
 
-  const handleCreateNamedWorkspace = async (name: string) => {
-    const slug = name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '')
-      .slice(0, 24);
-    const suffix = Math.random().toString(36).slice(2, 8);
-    setWorkspaceSessionId(`user-${slug || 'pact'}-${suffix}`);
-    await pactApi.updateProfile({displayName: name});
-    markOnboarded();
-    setOnboarded(true);
+  const handleRegisterAccount = async (payload: {
+    email: string;
+    password: string;
+    displayName: string;
+  }) => {
+    const session = await pactApi.authRegister(payload);
+    setUser(session.user);
+    setAuthenticated(true);
     await refreshWorkspace();
+  };
+
+  const handleLoginAccount = async (payload: {email: string; password: string}) => {
+    const session = await pactApi.authLogin(payload);
+    setUser(session.user);
+    setAuthenticated(true);
+    await refreshWorkspace();
+    void refreshSummary();
+  };
+
+  const handleSignOut = async () => {
+    await pactApi.authLogout();
+    setAuthenticated(false);
+    setUser(null);
+    setCommitments([]);
+    setAnalytics(null);
+    setNotifications([]);
+    setDailySummary('');
+    setRoute('home');
   };
 
   const handleToggleTheme = async () => {
@@ -214,12 +224,21 @@ export default function App() {
     setRoute(next);
   };
 
-  if (!onboarded) {
+  if (checkingSession) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F5F7F5] dark:bg-[#0C1714] text-sm text-[#64748B] dark:text-[#94ACA3]">
+        Verifying PACT session...
+      </div>
+    );
+  }
+
+  if (!authenticated) {
     return (
       <ErrorBoundary>
         <OnboardingPage
           onEnterGuest={handleEnterGuest}
-          onCreateNamedWorkspace={handleCreateNamedWorkspace}
+          onRegisterAccount={handleRegisterAccount}
+          onLoginAccount={handleLoginAccount}
         />
       </ErrorBoundary>
     );
@@ -364,6 +383,7 @@ export default function App() {
                 onLoadDemo={handleLoadDemo}
                 onResetDemo={handleResetDemo}
                 onDataCleared={refreshWorkspace}
+                onSignOut={handleSignOut}
               />
             )}
 

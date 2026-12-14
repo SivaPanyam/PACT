@@ -2,22 +2,18 @@ import React, {useMemo, useState} from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  CalendarClock,
   Camera,
   CheckCircle2,
   GitFork,
-  Mic,
   Plug,
   ShieldCheck,
-  Sparkles,
   X,
 } from 'lucide-react';
 import {pactApi} from '../services/api';
-import {
-  CommitmentStatus,
-  type CapturePipelineResponse,
-  type Commitment,
-} from '../types/pact';
-import {formatCurrency, generateSampleReceiptPngDataUrl} from '../utils/format';
+import type {CapturePipelineResponse, Commitment} from '../types/pact';
+import {formatCurrency, formatShortDate, generateSampleReceiptPngDataUrl} from '../utils/format';
+import {ImageRedactionEditor} from './ImageRedactionEditor';
 
 interface GuidedDemoModalProps {
   open: boolean;
@@ -29,46 +25,33 @@ interface GuidedDemoModalProps {
   onMutated: () => Promise<void>;
 }
 
-const SCENES = [
-  {id: 1, title: 'Scene 1 · The Problem', duration: '0:00 – 0:25', icon: Sparkles},
-  {id: 2, title: 'Scene 2 · Camera Intelligence', duration: '0:25 – 1:00', icon: Camera},
-  {id: 3, title: 'Scene 3 · Voice Intelligence', duration: '1:00 – 1:30', icon: Mic},
-  {id: 4, title: 'Scene 4 · Dependency Reasoning', duration: '1:30 – 2:05', icon: GitFork},
-  {id: 5, title: 'Scene 5 · Evidence Verification', duration: '2:05 – 2:40', icon: ShieldCheck},
-  {id: 6, title: 'Scene 6 · Future Vision', duration: '2:40 – 3:00', icon: Plug},
+const STEPS = [
+  {id: 1, label: '1. Capture Receipt', icon: Camera},
+  {id: 2, label: '2. Deadline & Rules', icon: CalendarClock},
+  {id: 3, label: '3. Reveal Consequences', icon: GitFork},
+  {id: 4, label: '4. Verify & Close', icon: ShieldCheck},
 ] as const;
 
 export const GuidedDemoModal: React.FC<GuidedDemoModalProps> = ({
   open,
   commitments,
   onClose,
-  onLoadDemo,
   onOpenGraphWithCascade,
   onOpenConnectors,
   onMutated,
 }) => {
-  const [scene, setScene] = useState(1);
+  const [step, setStep] = useState(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Scene 2 state
-  const receiptDataUrl = useMemo(
-    () => (open ? generateSampleReceiptPngDataUrl() : ''),
-    [open],
-  );
+  // Single uninterrupted commitment journey state
+  const rawReceiptUrl = useMemo(() => (open ? generateSampleReceiptPngDataUrl() : ''), [open]);
+  const [redactedReceiptUrl, setRedactedReceiptUrl] = useState<string>('');
+  const [redactionCount, setRedactionCount] = useState(0);
   const [visionResult, setVisionResult] = useState<CapturePipelineResponse | null>(null);
-  const [visionSaved, setVisionSaved] = useState(false);
-
-  // Scene 3 state
-  const [voiceTranscript] = useState(
-    'My landlord Rajesh Sharma promised to return my ₹15,000 security deposit within 7 days after key handover, provided electricity dues are cleared.',
-  );
-  const [voiceResult, setVoiceResult] = useState<CapturePipelineResponse | null>(null);
-  const [voiceSaved, setVoiceSaved] = useState(false);
-
-  // Scene 5 state
-  const [verifyOutput, setVerifyOutput] = useState<{
-    commitmentId: string;
+  const [trackedCommitment, setTrackedCommitment] = useState<Commitment | null>(null);
+  const [dependencyLinked, setDependencyLinked] = useState(false);
+  const [verifyState, setVerifyState] = useState<{
     matched: boolean;
     score: number;
     reasons: string[];
@@ -77,108 +60,104 @@ export const GuidedDemoModal: React.FC<GuidedDemoModalProps> = ({
 
   if (!open) return null;
 
-  const laptopCommitment =
-    commitments.find((c) => c.title.toLowerCase().includes('laptop')) ?? commitments[0];
-  const refundCommitment =
-    commitments.find(
-      (c) =>
-        c.status !== CommitmentStatus.RESOLVED &&
-        (c.title.toLowerCase().includes('refund') || c.amount === 2499),
-    ) ?? commitments.find((c) => c.status !== CommitmentStatus.RESOLVED);
+  const activeCommitment = trackedCommitment ?? commitments[0] ?? null;
 
-  const runScene2Vision = async () => {
+  const runCaptureAndSave = async () => {
     setBusy(true);
     setError(null);
     try {
+      const uploadUrl = redactedReceiptUrl || rawReceiptUrl;
       const res = await pactApi.captureImage(
-        receiptDataUrl,
+        uploadUrl,
         'image/png',
         'camera',
-        'Return refund receipt captured via mobile camera',
+        redactionCount > 0
+          ? `Return refund slip (${redactionCount} area(s) redacted locally before upload)`
+          : 'Return refund slip captured in guided end-to-end journey',
+        true,
       );
       setVisionResult(res);
-      setVisionSaved(false);
+
+      const draft = res.commitments[0];
+      if (draft) {
+        const created = await pactApi.createCommitment({
+          title: draft.title,
+          category: draft.category,
+          responsibleParty: draft.responsible_party,
+          beneficiary: draft.beneficiary || 'Self',
+          expectedOutcome: draft.expected_outcome,
+          amount: draft.amount,
+          currency: draft.currency || 'INR',
+          commitmentDate: draft.commitment_date || new Date().toISOString().slice(0, 10),
+          deadline: draft.deadline,
+          deadlineRule: draft.deadline_rule,
+          conditions: draft.conditions,
+          evidenceExcerpt: draft.evidence_excerpt,
+          sourceType: 'camera',
+          extractionConfidence: draft.confidence,
+          extractionExplanation: draft.extraction_explanation || 'Extracted from MetroTech receipt',
+          missingInformation: draft.missing_information,
+          evidencePayload: {
+            sourceType: 'camera',
+            sourceReference: 'MetroTech Refund Receipt (Redacted & Encrypted)',
+            fileName: 'metrotech-refund-receipt.png',
+            mimeType: 'image/png',
+            dataUrl: uploadUrl,
+            extractedText: res.extractedText,
+            evidenceExcerpt: draft.evidence_excerpt,
+          },
+        });
+        setTrackedCommitment(created.commitment);
+        await onMutated();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Vision capture failed.');
+      setError(err instanceof Error ? err.message : 'Receipt capture failed.');
     } finally {
       setBusy(false);
     }
   };
 
-  const saveDraftFromResult = async (
-    result: CapturePipelineResponse,
-    sourceReference: string,
-    markSaved: () => void,
-    imageUrl?: string,
-  ) => {
-    const draft = result.commitments[0];
-    if (!draft) return;
+  const linkDownstreamConsequence = async () => {
+    if (!activeCommitment) return;
     setBusy(true);
     setError(null);
     try {
-      await pactApi.createCommitment({
-        title: draft.title,
-        category: draft.category,
-        responsibleParty: draft.responsible_party,
-        beneficiary: draft.beneficiary || 'Self',
-        expectedOutcome: draft.expected_outcome,
-        amount: draft.amount,
-        currency: draft.currency || 'INR',
-        commitmentDate: draft.commitment_date || new Date().toISOString().slice(0, 10),
-        deadline: draft.deadline,
-        deadlineRule: draft.deadline_rule,
-        conditions: draft.conditions,
-        evidenceExcerpt: draft.evidence_excerpt,
-        sourceType: draft.source_type,
-        extractionConfidence: draft.confidence,
-        extractionExplanation: draft.extraction_explanation || 'Extracted during guided demo',
-        missingInformation: draft.missing_information,
-        evidencePayload: {
-          sourceReference,
-          extractedText: result.extractedText,
-          evidenceExcerpt: draft.evidence_excerpt,
-          dataUrl: imageUrl ?? null,
-          mimeType: imageUrl ? 'image/png' : 'text/plain',
+      await pactApi.createDependency({
+        sourceNodeId: `commitment:${activeCommitment.id}`,
+        targetNodeId: `demo-event-${Date.now()}`,
+        relationshipType: 'Depends on',
+        confirmedByUser: true,
+        newTargetNode: {
+          type: 'Calendar event',
+          label: 'Semester Fee & Hostel Renewal Payment',
+          subtitle: 'Time-sensitive payment depending on refund liquidity',
+          date: activeCommitment.deadline || new Date(Date.now() + 5 * 86400_000).toISOString().slice(0, 10),
         },
       });
-      markSaved();
+      setDependencyLinked(true);
       await onMutated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save commitment.');
+      setError(err instanceof Error ? err.message : 'Could not link downstream activity.');
     } finally {
       setBusy(false);
     }
   };
 
-  const runScene3Voice = async () => {
+  const runPaymentMatch = async () => {
+    if (!activeCommitment) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await pactApi.captureAudio({transcript: voiceTranscript});
-      setVoiceResult(res);
-      setVoiceSaved(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Voice extraction failed.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const runScene5Verify = async () => {
-    if (!refundCommitment) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const amt = refundCommitment.amount ?? 2499;
-      const res = await pactApi.verifyCommitment(refundCommitment.id, {
-        evidenceText: `UPI Credit Alert: INR ${amt.toLocaleString('en-IN')} credited from ${refundCommitment.responsibleParty}. UTR Ref 634918220144.`,
+      const amount = activeCommitment.amount ?? 3499;
+      const res = await pactApi.verifyCommitment(activeCommitment.id, {
+        evidenceText: `UPI Credit Alert: INR ${amount.toLocaleString('en-IN')} credited from ${activeCommitment.responsibleParty}. UTR Ref 634918220144.`,
         transactionRef: 'UTR634918220144',
-        detectedAmount: amt,
-        sourceReference: 'Bank UPI Credit SMS (Demo)',
+        detectedAmount: amount,
+        sourceReference: 'Bank UPI Credit Confirmation',
         confirmResolution: false,
       });
-      setVerifyOutput({
-        commitmentId: refundCommitment.id,
+      setTrackedCommitment(res.commitment);
+      setVerifyState({
         matched: res.match.matched,
         score: res.match.matchScore,
         reasons: res.match.reasons,
@@ -186,22 +165,23 @@ export const GuidedDemoModal: React.FC<GuidedDemoModalProps> = ({
       });
       await onMutated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Verification check failed.');
+      setError(err instanceof Error ? err.message : 'Payment match failed.');
     } finally {
       setBusy(false);
     }
   };
 
-  const runScene5Confirm = async () => {
-    if (!verifyOutput) return;
+  const runExplicitConfirm = async () => {
+    if (!activeCommitment || !verifyState) return;
     setBusy(true);
     setError(null);
     try {
-      await pactApi.confirmFulfillment(
-        verifyOutput.commitmentId,
-        'User confirmed UPI credit receipt during Scene 5 walkthrough.',
+      const res = await pactApi.confirmFulfillment(
+        activeCommitment.id,
+        'User reviewed UPI credit UTR634918220144 and explicitly confirmed fulfillment.',
       );
-      setVerifyOutput({...verifyOutput, confirmed: true});
+      setTrackedCommitment(res.commitment);
+      setVerifyState({...verifyState, confirmed: true});
       await onMutated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Confirmation failed.');
@@ -216,9 +196,9 @@ export const GuidedDemoModal: React.FC<GuidedDemoModalProps> = ({
         {/* Header */}
         <div className="px-5 py-4 bg-[#123D32] text-white flex items-center justify-between gap-4">
           <div>
-            <p className="text-[11px] font-mono text-[#79D8AE]">3-MINUTE GUIDED DEMO</p>
+            <p className="text-[11px] font-mono text-[#79D8AE]">END-TO-END LIVE JOURNEY</p>
             <h2 className="font-display text-base sm:text-lg font-bold">
-              {SCENES[scene - 1].title} ({SCENES[scene - 1].duration})
+              From Physical Receipt to Verified Recovery
             </h2>
           </div>
           <button
@@ -230,27 +210,27 @@ export const GuidedDemoModal: React.FC<GuidedDemoModalProps> = ({
           </button>
         </div>
 
-        {/* Scene Stepper */}
-        <div className="px-5 py-3 border-b border-[#E5ECE8] dark:border-[#1E332C] flex gap-1.5 overflow-x-auto">
-          {SCENES.map((s) => (
+        {/* 4-Step Uninterrupted Stepper */}
+        <div className="px-5 py-3 border-b border-[#E5ECE8] dark:border-[#1E332C] grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+          {STEPS.map((s) => (
             <button
               key={s.id}
               onClick={() => {
                 setError(null);
-                setScene(s.id);
+                setStep(s.id);
               }}
-              className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
-                scene === s.id
+              className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
+                step === s.id
                   ? 'bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714]'
                   : 'bg-[#F5F7F5] dark:bg-[#172B24] text-[#445B53] dark:text-[#A4B8B0]'
               }`}
             >
-              {s.id}. {s.title.split('·')[1]?.trim()}
+              {s.label}
             </button>
           ))}
         </div>
 
-        {/* Scene Body */}
+        {/* Step Body */}
         <div className="p-5 space-y-4 max-h-[68vh] overflow-y-auto">
           {error && (
             <div className="rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-4 py-3 text-xs text-[#DC2626] dark:text-red-300">
@@ -258,231 +238,182 @@ export const GuidedDemoModal: React.FC<GuidedDemoModalProps> = ({
             </div>
           )}
 
-          {scene === 1 && (
+          {step === 1 && (
             <div className="space-y-4">
-              <p className="text-sm text-[#172B24] dark:text-[#ECF3F0] leading-relaxed">
-                Everyday commitments—e-commerce refunds, warranty replacements, freelance invoices,
-                security deposits, and insurance reimbursements—get buried across WhatsApp chats,
-                paper receipts, emails, and phone calls.
+              <p className="text-sm text-[#445B53] dark:text-[#B4C6BE]">
+                <strong>Step 1 — Capture &amp; redact on-device:</strong> Optionally drag a black
+                privacy mask across any sensitive region on this receipt, then extract the ₹3,499
+                refund promise via live Gemini Vision and store the proof encrypted at rest
+                (AES-256-GCM).
               </p>
-              <div className="rounded-xl bg-[#F5F7F5] dark:bg-[#0F1C18] border border-[#E5ECE8] dark:border-[#1E332C] p-4 space-y-2 text-xs">
-                <p className="font-semibold text-[#123D32] dark:text-[#79D8AE]">
-                  Current workspace status: {commitments.length} commitments tracked
-                </p>
-                <p className="text-[#445B53] dark:text-[#B4C6BE]">
-                  PACT converts scattered proof into structured records, maps downstream personal
-                  impact in a Commitment Graph, and verifies outcomes with human-in-the-loop safety.
-                </p>
-              </div>
-              {commitments.length === 0 && (
+
+              <ImageRedactionEditor
+                sourceDataUrl={rawReceiptUrl}
+                fileName="metrotech-return-refund-slip.png"
+                onRedactedChange={(url, count) => {
+                  setRedactedReceiptUrl(url);
+                  setRedactionCount(count);
+                }}
+              />
+
+              <div className="flex flex-wrap items-center gap-3">
                 <button
                   disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      await onLoadDemo();
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-xs font-semibold"
+                  onClick={() => void runCaptureAndSave()}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-xs font-semibold disabled:opacity-50"
                 >
-                  {busy ? 'Loading...' : 'Load 8 realistic demo commitments first'}
+                  {busy
+                    ? 'Extracting & encrypting...'
+                    : trackedCommitment
+                      ? 'Re-run live extraction'
+                      : 'Extract with Gemini & save commitment'}
                 </button>
-              )}
-            </div>
-          )}
-
-          {scene === 2 && (
-            <div className="space-y-4">
-              <p className="text-sm text-[#445B53] dark:text-[#B4C6BE]">
-                Run real server-side <strong>Gemini multimodal vision</strong> on this return refund
-                receipt image to extract the responsible party, ₹3,499 amount, 5-business-day
-                deadline, and verbatim evidence excerpt.
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
-                <img
-                  src={receiptDataUrl}
-                  alt="Sample MetroTech return refund slip"
-                  className="w-full max-h-64 object-contain rounded-xl border border-[#DCE4DF] dark:border-[#243E35] bg-white"
-                />
-                <div className="space-y-3">
-                  <button
-                    disabled={busy}
-                    onClick={() => void runScene2Vision()}
-                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-xs font-semibold"
-                  >
-                    {busy ? 'Extracting with Gemini Vision...' : 'Run live Gemini Vision capture'}
-                  </button>
-
-                  {visionResult && visionResult.commitments[0] && (
-                    <div className="rounded-xl bg-[#F4FAF7] dark:bg-[#0F1C18] border border-[#CBE5D8] dark:border-[#254539] p-3.5 text-xs space-y-1.5">
-                      <p className="font-bold text-[#123D32] dark:text-[#79D8AE]">
-                        {visionResult.commitments[0].title}
-                      </p>
-                      <p>Party: {visionResult.commitments[0].responsible_party}</p>
-                      <p>Amount: {formatCurrency(visionResult.commitments[0].amount)}</p>
-                      <p>Deadline: {visionResult.commitments[0].deadline ?? '5 business days'}</p>
-                      <p className="text-[11px] text-[#64748B]">
-                        Model: {visionResult.modelIdentifier} · {visionResult.latencyMs} ms
-                      </p>
-                      {!visionSaved ? (
-                        <button
-                          disabled={busy}
-                          onClick={() =>
-                            void saveDraftFromResult(
-                              visionResult,
-                              'MetroTech Refund Receipt (Demo Camera)',
-                              () => setVisionSaved(true),
-                              receiptDataUrl,
-                            )
-                          }
-                          className="mt-2 w-full min-h-[40px] rounded-lg bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] font-semibold"
-                        >
-                          Save to Commitment Ledger
-                        </button>
-                      ) : (
-                        <p className="text-[#15803D] dark:text-emerald-400 font-semibold flex items-center gap-1 pt-1">
-                          <CheckCircle2 className="w-4 h-4" /> Saved with linked receipt evidence
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </div>
+                {trackedCommitment && (
+                  <span className="text-xs font-semibold text-[#15803D] dark:text-emerald-400 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4" />
+                    Saved: {trackedCommitment.title} ({formatCurrency(trackedCommitment.amount)})
+                  </span>
+                )}
               </div>
             </div>
           )}
 
-          {scene === 3 && (
+          {step === 2 && (
             <div className="space-y-4">
               <p className="text-sm text-[#445B53] dark:text-[#B4C6BE]">
-                Voice notes capture verbal promises instantly. Watch Gemini extract a{' '}
-                <strong>conditional deadline</strong> ("7 days after key handover") so the
-                countdown pauses until handover is confirmed.
+                <strong>Step 2 — Deterministic deadline &amp; rule inspection:</strong> PACT never
+                lets an LLM guess business days. Weekends, regional public holidays, leap years, and
+                unconfirmed conditional triggers are resolved by our deterministic temporal engine.
               </p>
-              <div className="rounded-xl bg-[#F5F7F5] dark:bg-[#0F1C18] border border-[#E5ECE8] dark:border-[#1E332C] p-4 text-xs italic text-[#172B24] dark:text-[#ECF3F0]">
-                "{voiceTranscript}"
-              </div>
-              <button
-                disabled={busy}
-                onClick={() => void runScene3Voice()}
-                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-xs font-semibold"
-              >
-                {busy ? 'Running Gemini extraction...' : 'Extract conditional promise with Gemini'}
-              </button>
 
-              {voiceResult && voiceResult.commitments[0] && (
-                <div className="rounded-xl bg-[#F4FAF7] dark:bg-[#0F1C18] border border-[#CBE5D8] dark:border-[#254539] p-4 text-xs space-y-1.5">
-                  <p className="font-bold text-[#123D32] dark:text-[#79D8AE]">
-                    {voiceResult.commitments[0].title}
+              {activeCommitment ? (
+                <div className="rounded-xl bg-[#F4FAF7] dark:bg-[#0F1C18] border border-[#CBE5D8] dark:border-[#254539] p-4 space-y-2 text-xs">
+                  <p className="font-display text-sm font-bold text-[#123D32] dark:text-[#79D8AE]">
+                    {activeCommitment.title}
                   </p>
                   <p>
-                    Party: {voiceResult.commitments[0].responsible_party} · Amount:{' '}
-                    {formatCurrency(voiceResult.commitments[0].amount)}
+                    <strong>Responsible party:</strong> {activeCommitment.responsibleParty} ·{' '}
+                    <strong>Value:</strong> {formatCurrency(activeCommitment.amount)}
                   </p>
                   <p>
-                    Rule: {voiceResult.commitments[0].deadline_rule?.type ?? 'conditional'} (
-                    {voiceResult.commitments[0].deadline_rule?.trigger ?? 'key handover'})
+                    <strong>Resolved deadline:</strong>{' '}
+                    <span className="font-mono font-semibold">
+                      {formatShortDate(activeCommitment.deadline)}
+                    </span>
                   </p>
-                  <p className="text-[#64748B]">
-                    Model: {voiceResult.modelIdentifier} · {voiceResult.latencyMs} ms
+                  <p>
+                    <strong>Evidence excerpt:</strong> &ldquo;{activeCommitment.evidenceExcerpt}&rdquo;
                   </p>
-                  {!voiceSaved ? (
-                    <button
-                      disabled={busy}
-                      onClick={() =>
-                        void saveDraftFromResult(
-                          voiceResult,
-                          'Voice Note — Landlord Security Deposit',
-                          () => setVoiceSaved(true),
-                        )
-                      }
-                      className="mt-2 min-h-[40px] px-4 rounded-lg bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] font-semibold"
-                    >
-                      Save conditional commitment
-                    </button>
-                  ) : (
-                    <p className="text-[#15803D] dark:text-emerald-400 font-semibold flex items-center gap-1 pt-1">
-                      <CheckCircle2 className="w-4 h-4" /> Saved to ledger
+                  {visionResult && (
+                    <p className="text-[11px] text-[#64748B]">
+                      Extracted by <span className="font-mono">{visionResult.modelIdentifier}</span>{' '}
+                      in {visionResult.latencyMs} ms · Evidence SHA-256{' '}
+                      <span className="font-mono">{visionResult.evidenceHash.slice(0, 12)}</span>
                     </p>
                   )}
                 </div>
+              ) : (
+                <p className="text-xs text-[#64748B]">
+                  Run Step 1 first to capture a real receipt commitment.
+                </p>
               )}
             </div>
           )}
 
-          {scene === 4 && (
+          {step === 3 && (
             <div className="space-y-4">
               <p className="text-sm text-[#445B53] dark:text-[#B4C6BE]">
-                PACT's <strong>Personal Commitment Graph</strong> connects vendor delays to your
-                real-life milestones. Simulate a delay on the laptop replacement to trace downstream
-                impact across{' '}
-                <em>
-                  Laptop availability → College project presentation → Academic submission &
-                  Upcoming online interview
-                </em>
-                .
+                <strong>Step 3 — Reveal real-life consequences:</strong> Link this commitment to a
+                time-sensitive downstream milestone, then open the Personal Commitment Graph with
+                live delay cascade propagation active.
               </p>
-              <button
-                onClick={() => {
-                  if (laptopCommitment) {
-                    onOpenGraphWithCascade(laptopCommitment.id);
-                    onClose();
-                  }
-                }}
-                disabled={!laptopCommitment}
-                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-xs font-semibold flex items-center gap-2 disabled:opacity-50"
-              >
-                <GitFork className="w-4 h-4" />
-                <span>Open Graph with live delay cascade</span>
-              </button>
+
+              {activeCommitment ? (
+                <div className="space-y-3">
+                  {!dependencyLinked ? (
+                    <button
+                      disabled={busy}
+                      onClick={() => void linkDownstreamConsequence()}
+                      className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#E4F7EE] dark:bg-[#1B382E] text-[#123D32] dark:text-[#79D8AE] text-xs font-semibold"
+                    >
+                      {busy
+                        ? 'Linking milestone...'
+                        : `Link "${activeCommitment.title}" to Semester Fee Renewal`}
+                    </button>
+                  ) : (
+                    <p className="text-xs font-semibold text-[#15803D] dark:text-emerald-400 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4" /> Downstream dependency added to graph.
+                    </p>
+                  )}
+
+                  <div>
+                    <button
+                      onClick={() => {
+                        onOpenGraphWithCascade(activeCommitment.id);
+                        onClose();
+                      }}
+                      className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-xs font-semibold flex items-center gap-2"
+                    >
+                      <GitFork className="w-4 h-4" />
+                      <span>Open Graph with delay cascade</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-[#64748B]">
+                  Capture a commitment in Step 1 or load demo records to inspect consequences.
+                </p>
+              )}
             </div>
           )}
 
-          {scene === 5 && (
+          {step === 4 && (
             <div className="space-y-4">
               <p className="text-sm text-[#445B53] dark:text-[#B4C6BE]">
-                When a bank credit arrives, PACT matches the amount & counterparty to flag a
-                candidate match—but <strong>never auto-closes</strong> the record without your
-                explicit confirmation.
+                <strong>Step 4 — Evidence verification &amp; explicit closure:</strong> Match an
+                incoming UPI credit proof against this commitment. Notice PACT transitions to{' '}
+                <code className="font-mono text-xs">VERIFICATION_PENDING</code> and refuses to
+                auto-close until you explicitly confirm fulfillment.
               </p>
-              {refundCommitment ? (
+
+              {activeCommitment ? (
                 <div className="rounded-xl bg-[#F5F7F5] dark:bg-[#0F1C18] border border-[#E5ECE8] dark:border-[#1E332C] p-4 space-y-3 text-xs">
-                  <p className="font-bold text-[#172B24] dark:text-[#ECF3F0]">
-                    Target commitment: {refundCommitment.title} (
-                    {formatCurrency(refundCommitment.amount)})
+                  <p className="font-bold">
+                    Commitment: {activeCommitment.title} ({formatCurrency(activeCommitment.amount)})
+                    · Status: <span className="font-mono">{activeCommitment.status}</span>
                   </p>
-                  {!verifyOutput ? (
+
+                  {!verifyState ? (
                     <button
                       disabled={busy}
-                      onClick={() => void runScene5Verify()}
+                      onClick={() => void runPaymentMatch()}
                       className="min-h-[42px] px-4 py-2 rounded-xl bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] font-semibold"
                     >
-                      {busy ? 'Matching payment evidence...' : 'Match sample UPI credit proof'}
+                      {busy ? 'Matching UPI proof...' : 'Import & match UPI credit proof'}
                     </button>
                   ) : (
                     <div className="space-y-2">
                       <p className="font-semibold text-[#D97706] dark:text-amber-400">
-                        Candidate match score: {Math.round(verifyOutput.score)}% — Status
-                        moved to VERIFICATION_PENDING (auto-resolve disabled)
+                        Match score: {Math.round(verifyState.score)}% — Status moved to
+                        VERIFICATION_PENDING (auto-resolve disabled)
                       </p>
                       <ul className="list-disc pl-4 space-y-0.5 text-[#445B53] dark:text-[#B4C6BE]">
-                        {verifyOutput.reasons.map((r, i) => (
+                        {verifyState.reasons.map((r, i) => (
                           <li key={i}>{r}</li>
                         ))}
                       </ul>
-                      {!verifyOutput.confirmed ? (
+                      {!verifyState.confirmed ? (
                         <button
                           disabled={busy}
-                          onClick={() => void runScene5Confirm()}
+                          onClick={() => void runExplicitConfirm()}
                           className="min-h-[42px] px-4 py-2 rounded-xl bg-[#15803D] text-white font-semibold"
                         >
                           {busy ? 'Confirming...' : 'Explicitly Confirm Fulfillment -> RESOLVED'}
                         </button>
                       ) : (
                         <p className="text-[#15803D] dark:text-emerald-400 font-semibold flex items-center gap-1.5">
-                          <CheckCircle2 className="w-4 h-4" /> Confirmed RESOLVED — Analytics
-                          Confirmed Recovered Amount updated!
+                          <CheckCircle2 className="w-4 h-4" /> Confirmed RESOLVED — Confirmed
+                          Recovered Amount &amp; audit trail updated!
                         </p>
                       )}
                     </div>
@@ -490,30 +421,23 @@ export const GuidedDemoModal: React.FC<GuidedDemoModalProps> = ({
                 </div>
               ) : (
                 <p className="text-xs text-[#64748B]">
-                  All commitments are already resolved! Reset demo data in Settings to replay Scene
-                  5.
+                  Capture a commitment in Step 1 to run verification.
                 </p>
               )}
-            </div>
-          )}
 
-          {scene === 6 && (
-            <div className="space-y-4">
-              <p className="text-sm text-[#445B53] dark:text-[#B4C6BE]">
-                Explore all 10 capture connectors—including transparent Gmail/Calendar Demo Sync,
-                the local OTP-blocking Android Notification Simulator, and the native Kotlin/Jetpack
-                Compose companion architecture.
-              </p>
-              <button
-                onClick={() => {
-                  onOpenConnectors();
-                  onClose();
-                }}
-                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-xs font-semibold flex items-center gap-2"
-              >
-                <Plug className="w-4 h-4" />
-                <span>Open Connectors & Android Companion Simulator</span>
-              </button>
+              <div className="pt-2 border-t border-[#E5ECE8] dark:border-[#1E332C] flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-[#64748B]">Want to explore connectors &amp; OTP blocking?</span>
+                <button
+                  onClick={() => {
+                    onOpenConnectors();
+                    onClose();
+                  }}
+                  className="min-h-[38px] px-3.5 rounded-lg border border-[#123D32] dark:border-[#79D8AE] text-[#123D32] dark:text-[#79D8AE] font-semibold flex items-center gap-1.5"
+                >
+                  <Plug className="w-3.5 h-3.5" />
+                  <span>Open Connectors &amp; Android Simulator</span>
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -521,10 +445,10 @@ export const GuidedDemoModal: React.FC<GuidedDemoModalProps> = ({
         {/* Footer Controls */}
         <div className="px-5 py-3.5 border-t border-[#E5ECE8] dark:border-[#1E332C] flex items-center justify-between gap-3">
           <button
-            disabled={scene === 1}
+            disabled={step === 1}
             onClick={() => {
               setError(null);
-              setScene((s) => Math.max(1, s - 1));
+              setStep((s) => Math.max(1, s - 1));
             }}
             className="min-h-[42px] px-4 rounded-xl border border-[#DCE4DF] dark:border-[#243E35] text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40"
           >
@@ -533,18 +457,18 @@ export const GuidedDemoModal: React.FC<GuidedDemoModalProps> = ({
           </button>
 
           <span className="text-xs font-mono text-[#64748B]">
-            Scene {scene} / {SCENES.length}
+            Step {step} / {STEPS.length}
           </span>
 
-          {scene < SCENES.length ? (
+          {step < STEPS.length ? (
             <button
               onClick={() => {
                 setError(null);
-                setScene((s) => Math.min(SCENES.length, s + 1));
+                setStep((s) => Math.min(STEPS.length, s + 1));
               }}
               className="min-h-[42px] px-4 rounded-xl bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-xs font-semibold flex items-center gap-1.5"
             >
-              <span>Next scene</span>
+              <span>Next step</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           ) : (
@@ -552,7 +476,7 @@ export const GuidedDemoModal: React.FC<GuidedDemoModalProps> = ({
               onClick={onClose}
               className="min-h-[42px] px-4 rounded-xl bg-[#123D32] text-white dark:bg-[#79D8AE] dark:text-[#0C1714] text-xs font-semibold"
             >
-              Finish demo
+              Finish journey
             </button>
           )}
         </div>
