@@ -1,0 +1,6 @@
+{
+  "name": "PACT — Personal AI Commitment Tracker",
+  "description": "Never lose track of what you're promised. Track commitments, verify evidence, analyze delay risks, and visualize life dependencies with Gemini AI.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
